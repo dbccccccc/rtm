@@ -178,10 +178,11 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
+          $sums = Get-ChildItem dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
-          } | Out-File -Encoding ascii dist\SHA256SUMS.txt
+          }
+          $sums | Out-File -Encoding ascii dist\SHA256SUMS.txt
           Get-Content dist\SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
