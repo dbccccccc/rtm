@@ -9,8 +9,8 @@ use super::widgets::{chevron, help_mark, primary_button, step_mark, strong, swit
 use super::{Action, Env};
 use crate::i18n::{Language, tr, trf};
 use crate::settings::{
-    DEFAULT_FONT_FAMILY, FontWeight, TASKBAR_FONT_SIZES, Tab, TaskbarClickAction, TaskbarStyle,
-    ThemePref, UpdateSpeed,
+    DEFAULT_FONT_FAMILY, FontWeight, TASKBAR_FONT_SIZES, Tab, TaskbarClickAction, TaskbarDock,
+    TaskbarStyle, ThemePref, UpdateSpeed,
 };
 use crate::taskbar::FontSpec;
 use eframe::egui::{
@@ -497,13 +497,40 @@ impl State {
                     },
                 );
                 rows.enabled = taskbar_on;
-                if taskbar_on
-                    && env.settings.taskbar_offset_x != 0
-                    && rows.action(tr("Taskbar position"), None, tr("Reset"))
-                {
-                    env.settings.taskbar_offset_x = 0;
-                    changed = true;
-                }
+                rows.row(
+                    tr("Taskbar position"),
+                    Some(tr(
+                        "Dock on the far right (next to the system tray) or far left of the taskbar. Drag horizontally to fine-tune.",
+                    )),
+                    false,
+                    |ui| {
+                        let prev_dock = env.settings.taskbar_dock;
+                        egui::ComboBox::from_id_salt("taskbar-dock")
+                            .width(CONTROL_WIDTH)
+                            .selected_text(tr(env.settings.taskbar_dock.label()))
+                            .show_ui(ui, |ui| {
+                                for opt in TaskbarDock::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut env.settings.taskbar_dock,
+                                            opt,
+                                            tr(opt.label()),
+                                        )
+                                        .changed()
+                                    {
+                                        if env.settings.taskbar_dock != prev_dock {
+                                            env.settings.taskbar_offset_x = 0;
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        if env.settings.taskbar_offset_x != 0 && ui.button(tr("Reset")).clicked() {
+                            env.settings.taskbar_offset_x = 0;
+                            changed = true;
+                        }
+                    },
+                );
 
                 rows.row(
                     tr("Displayed metrics"),

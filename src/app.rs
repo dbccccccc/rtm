@@ -1160,6 +1160,7 @@ impl eframe::App for App {
                     let disk = Settings::load();
                     self.settings.taskbar = disk.taskbar;
                     self.settings.meter_metrics = disk.meter_metrics;
+                    self.settings.taskbar_dock = disk.taskbar_dock;
                     self.settings.taskbar_offset_x = disk.taskbar_offset_x;
                     let meter_active = self.settings.taskbar != TaskbarStyle::Off
                         && self.settings.meter_metrics.any();

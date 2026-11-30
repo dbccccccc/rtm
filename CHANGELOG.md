@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+Added
+- Taskbar dock position option (`Right` / `Left`) in both Settings and the taskbar right-click menu, allowing the status bar to dock flush against the far right (beside the system tray) or the far left edge of the taskbar while keeping horizontal drag fine-tuning and one-click reset.
+
+Changed
+- Tightened the right-side taskbar dock margin and metric spacing so the status bar hugs closely against the system tray without excess trailing gap.
+
 ## 0.5.0
 
 Added

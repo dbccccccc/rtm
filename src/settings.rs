@@ -120,6 +120,27 @@ impl TaskbarStyle {
     }
 }
 
+/// Which side of the Windows taskbar the status bar docks to by default.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TaskbarDock {
+    /// Flush against the right side (immediately beside the system tray).
+    #[default]
+    Right,
+    /// Flush against the left side of the taskbar.
+    Left,
+}
+
+impl TaskbarDock {
+    pub const ALL: [TaskbarDock; 2] = [TaskbarDock::Right, TaskbarDock::Left];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskbarDock::Right => "Right",
+            TaskbarDock::Left => "Left",
+        }
+    }
+}
+
 /// How clicking the taskbar status bar or tray icon opens/toggles the main window.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TaskbarClickAction {
@@ -281,6 +302,8 @@ pub struct Settings {
     pub taskbar: TaskbarStyle,
     /// Which metrics are displayed in the taskbar status bar.
     pub meter_metrics: MeterMetrics,
+    /// Which side of the taskbar the status bar docks to (`Right` or `Left`).
+    pub taskbar_dock: TaskbarDock,
     /// User horizontal drag offset (in physical pixels) relative to default taskbar dock position.
     pub taskbar_offset_x: i32,
     /// Single-click or double-click on the taskbar status bar / tray icon to open RTM.
@@ -317,6 +340,7 @@ impl Default for Settings {
             details_columns: Vec::new(),
             taskbar: TaskbarStyle::Graph,
             meter_metrics: MeterMetrics::default(),
+            taskbar_dock: TaskbarDock::Right,
             taskbar_offset_x: 0,
             taskbar_click: TaskbarClickAction::SingleClick,
             font_family: DEFAULT_FONT_FAMILY.to_string(),

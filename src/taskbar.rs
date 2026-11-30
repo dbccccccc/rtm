@@ -11,7 +11,7 @@ use crate::i18n::tr;
 use crate::model::{HISTORY_LEN, Snapshot};
 use crate::settings::{
     DEFAULT_FONT_FAMILY, DEFAULT_TASKBAR_FONT_SIZE, FontWeight, MeterMetrics, Settings, Tab,
-    TaskbarClickAction, TaskbarStyle,
+    TaskbarClickAction, TaskbarDock, TaskbarStyle,
 };
 use crate::sys::reg::Key;
 use crate::sys::shell;
@@ -84,12 +84,15 @@ const CMD_METRIC_MEM: usize = 23;
 const CMD_METRIC_DISK: usize = 24;
 const CMD_RESET_POS: usize = 30;
 const CMD_HIDE_BAR: usize = 31;
+const CMD_DOCK_RIGHT: usize = 32;
+const CMD_DOCK_LEFT: usize = 33;
 const CMD_AUTOSTART: usize = 40;
 const CMD_EXIT: usize = 50;
 
 static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static STYLE: AtomicU8 = AtomicU8::new(1);
 static METRICS: AtomicU8 = AtomicU8::new(0x1f);
+static DOCK: AtomicU8 = AtomicU8::new(0);
 static OFFSET_X: AtomicI32 = AtomicI32::new(0);
 static CLICK_ACTION: AtomicU8 = AtomicU8::new(0);
 static LIGHT_TASKBAR: AtomicBool = AtomicBool::new(false);
@@ -144,6 +147,20 @@ fn store_font_spec(spec: FontSpec) {
     {
         *g = Some(spec);
         FONT_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn dock_to_u8(d: TaskbarDock) -> u8 {
+    match d {
+        TaskbarDock::Right => 0,
+        TaskbarDock::Left => 1,
+    }
+}
+
+fn dock_from_u8(v: u8) -> TaskbarDock {
+    match v {
+        1 => TaskbarDock::Left,
+        _ => TaskbarDock::Right,
     }
 }
 
@@ -1315,12 +1332,12 @@ impl LayoutSpec {
         let fs = font_size.clamp(10, 15) as f32 / 12.0;
         let win_h = (taskbar_h - s(6.0)).clamp(s(26.0), s(44.0));
         Self {
-            pad_x: s(8.0),
-            item_gap: s(10.0),
+            pad_x: s(6.0),
+            item_gap: s(9.0),
             inner_gap: s(5.0),
             net_arrow_w: s(10.0 * fs),
-            net_text_w: s(72.0 * fs),
-            pct_text_w: s(34.0 * fs),
+            net_text_w: s(70.0 * fs),
+            pct_text_w: s(30.0 * fs),
             graph_w: s(28.0),
             bar_single_w: s(5.0),
             bar_net_w: s(12.0),
@@ -1971,6 +1988,33 @@ unsafe fn query_taskbar() -> Option<TaskbarGeom> {
     }
 }
 
+/// Compute the horizontal screen X coordinate of the taskbar status bar for the active dock
+/// side (`Right` hugs immediately against the system tray / far right; `Left` hugs the far left
+/// edge of the taskbar), applying any horizontal drag offset and clamping inside `bar_rect`.
+fn compute_bar_x(
+    dock: TaskbarDock,
+    bar_rect: RECT,
+    notify_rect: Option<RECT>,
+    w: i32,
+    offset_x: i32,
+    scale: f32,
+) -> i32 {
+    let right_gap = (2.0 * scale).round() as i32;
+    let left_gap = (4.0 * scale).round() as i32;
+    let default_x = match dock {
+        TaskbarDock::Right => match notify_rect {
+            Some(nr) if nr.right > nr.left && nr.left > bar_rect.left + w + right_gap => {
+                nr.left - w - right_gap
+            }
+            _ => bar_rect.right - w - right_gap,
+        },
+        TaskbarDock::Left => bar_rect.left + left_gap,
+    };
+    let min_x = bar_rect.left + 2;
+    let max_x = (bar_rect.right - w - 2).max(min_x);
+    (default_x + offset_x).clamp(min_x, max_x)
+}
+
 /// True when a fullscreen application covers the taskbar's monitor.
 unsafe fn fullscreen_app_active(monitor_rect: RECT, self_hwnd: HWND, tip_hwnd: HWND) -> bool {
     unsafe {
@@ -2225,14 +2269,15 @@ impl State {
 
         let w = canvas.w as i32;
         let h = canvas.h as i32;
-        let gap = (8.0 * scale).round() as i32;
-        let default_x = match geom.notify_rect {
-            Some(nr) if nr.left > geom.bar_rect.left + w + gap => nr.left - w - gap,
-            _ => geom.bar_rect.right - w - (140.0 * scale).round() as i32,
-        };
-        let min_x = geom.bar_rect.left + 4;
-        let max_x = (geom.bar_rect.right - w - 4).max(min_x);
-        let x = (default_x + OFFSET_X.load(Ordering::Relaxed)).clamp(min_x, max_x);
+        let dock = dock_from_u8(DOCK.load(Ordering::Relaxed));
+        let x = compute_bar_x(
+            dock,
+            geom.bar_rect,
+            geom.notify_rect,
+            w,
+            OFFSET_X.load(Ordering::Relaxed),
+            scale,
+        );
         let y = geom.bar_rect.top + (tb_h - h) / 2;
 
         self.last_rect = RECT {
@@ -2270,6 +2315,7 @@ impl State {
         self.hide_tip();
         let cur_style = style_from_u8(STYLE.load(Ordering::Relaxed));
         let cur_metrics = MeterMetrics::from_bits(METRICS.load(Ordering::Relaxed));
+        let cur_dock = dock_from_u8(DOCK.load(Ordering::Relaxed));
         let has_offset = OFFSET_X.load(Ordering::Relaxed) != 0;
 
         unsafe {
@@ -2343,13 +2389,33 @@ impl State {
                 let _ = AppendMenuW(menu, MF_POPUP, metrics_menu.0 as usize, pcwstr(&title));
             }
 
-            item(
-                menu,
-                CMD_RESET_POS,
-                tr("Reset taskbar position"),
-                false,
-                has_offset,
-            );
+            // Position submenu (Right / Left / Reset offset)
+            if let Ok(pos_menu) = CreatePopupMenu() {
+                item(
+                    pos_menu,
+                    CMD_DOCK_RIGHT,
+                    tr(TaskbarDock::Right.label()),
+                    cur_dock == TaskbarDock::Right,
+                    true,
+                );
+                item(
+                    pos_menu,
+                    CMD_DOCK_LEFT,
+                    tr(TaskbarDock::Left.label()),
+                    cur_dock == TaskbarDock::Left,
+                    true,
+                );
+                let _ = AppendMenuW(pos_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                item(
+                    pos_menu,
+                    CMD_RESET_POS,
+                    tr("Reset taskbar position"),
+                    false,
+                    has_offset,
+                );
+                let title = wide(tr("Taskbar position"));
+                let _ = AppendMenuW(menu, MF_POPUP, pos_menu.0 as usize, pcwstr(&title));
+            }
             item(menu, CMD_HIDE_BAR, tr("Hide taskbar bar"), false, true);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             item(
@@ -2403,6 +2469,14 @@ impl State {
                 CMD_METRIC_DISK => {
                     self.mutate_settings(hwnd, |s| s.meter_metrics.disk = !s.meter_metrics.disk)
                 }
+                CMD_DOCK_RIGHT => self.mutate_settings(hwnd, |s| {
+                    s.taskbar_dock = TaskbarDock::Right;
+                    s.taskbar_offset_x = 0;
+                }),
+                CMD_DOCK_LEFT => self.mutate_settings(hwnd, |s| {
+                    s.taskbar_dock = TaskbarDock::Left;
+                    s.taskbar_offset_x = 0;
+                }),
                 CMD_RESET_POS => self.mutate_settings(hwnd, |s| s.taskbar_offset_x = 0),
                 CMD_HIDE_BAR => self.mutate_settings(hwnd, |s| s.taskbar = TaskbarStyle::Off),
                 CMD_AUTOSTART => {
@@ -2426,6 +2500,7 @@ impl State {
         let updated = Settings::update_on_disk(f);
         STYLE.store(style_to_u8(updated.taskbar), Ordering::Relaxed);
         METRICS.store(updated.meter_metrics.to_bits(), Ordering::Relaxed);
+        DOCK.store(dock_to_u8(updated.taskbar_dock), Ordering::Relaxed);
         OFFSET_X.store(updated.taskbar_offset_x, Ordering::Relaxed);
         self.shared
             .set_tray_active(updated.taskbar != TaskbarStyle::Off && updated.meter_metrics.any());
@@ -2686,6 +2761,7 @@ pub fn spawn(
 ) {
     STYLE.store(style_to_u8(settings.taskbar), Ordering::Relaxed);
     METRICS.store(settings.meter_metrics.to_bits(), Ordering::Relaxed);
+    DOCK.store(dock_to_u8(settings.taskbar_dock), Ordering::Relaxed);
     OFFSET_X.store(settings.taskbar_offset_x, Ordering::Relaxed);
     CLICK_ACTION.store(click_to_u8(settings.taskbar_click), Ordering::Relaxed);
     store_font_spec(FontSpec::from_settings(settings));
@@ -2839,6 +2915,7 @@ pub fn notify_update() {
 pub fn set_config(settings: &Settings) {
     STYLE.store(style_to_u8(settings.taskbar), Ordering::Relaxed);
     METRICS.store(settings.meter_metrics.to_bits(), Ordering::Relaxed);
+    DOCK.store(dock_to_u8(settings.taskbar_dock), Ordering::Relaxed);
     OFFSET_X.store(settings.taskbar_offset_x, Ordering::Relaxed);
     CLICK_ACTION.store(click_to_u8(settings.taskbar_click), Ordering::Relaxed);
     store_font_spec(FontSpec::from_settings(settings));
@@ -3084,5 +3161,45 @@ mod tests {
 
         // BGRA -> RGBA channel swap preserves premultiplied alpha.
         assert_eq!(bgra_to_rgba(&[10, 20, 30, 200]), vec![30, 20, 10, 200]);
+    }
+
+    #[test]
+    fn dock_position_hugs_right_tray_or_left_edge() {
+        let bar = RECT {
+            left: 0,
+            top: 1032,
+            right: 1920,
+            bottom: 1080,
+        };
+        let notify = RECT {
+            left: 1680,
+            top: 1032,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Right dock with TrayNotifyWnd hugs immediately to its left (2px gap).
+        assert_eq!(
+            compute_bar_x(TaskbarDock::Right, bar, Some(notify), 300, 0, 1.0),
+            1680 - 300 - 2
+        );
+        // Right dock without TrayNotifyWnd hugs far right edge of taskbar.
+        assert_eq!(
+            compute_bar_x(TaskbarDock::Right, bar, None, 300, 0, 1.0),
+            1920 - 300 - 2
+        );
+        // Left dock sits at the left edge of the taskbar.
+        assert_eq!(
+            compute_bar_x(TaskbarDock::Left, bar, Some(notify), 300, 0, 1.0),
+            4
+        );
+        // Drag offset shifts and clamps cleanly inside the taskbar.
+        assert_eq!(
+            compute_bar_x(TaskbarDock::Left, bar, Some(notify), 300, 120, 1.0),
+            124
+        );
+        assert_eq!(
+            compute_bar_x(TaskbarDock::Left, bar, Some(notify), 300, -500, 1.0),
+            2
+        );
     }
 }
