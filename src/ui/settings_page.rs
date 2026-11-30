@@ -8,8 +8,8 @@ use super::theme::Palette;
 use super::widgets::{chevron, help_mark, primary_button, step_mark, strong, switch};
 use super::{Action, Env};
 use crate::i18n::{Language, tr, trf};
-use crate::settings::{Tab, ThemePref, TrayStyle, UpdateSpeed};
-use eframe::egui::{self, Align, Layout, Response, RichText, Sense, Stroke, Ui, vec2};
+use crate::settings::{Tab, TaskbarStyle, ThemePref, TrayStyle, UpdateSpeed};
+use eframe::egui::{self, Align, Color32, Layout, Response, RichText, Sense, Stroke, Ui, vec2};
 use std::time::{Duration, Instant};
 
 /// UI frames drawn per second (x10), averaged over five seconds.
@@ -50,6 +50,8 @@ pub struct State {
     explain_open: bool,
     /// Meter style to return to when the meter is switched back on.
     last_tray: Option<TrayStyle>,
+    /// Taskbar style to return to when the taskbar status bar is switched back on.
+    last_taskbar: Option<TaskbarStyle>,
 }
 
 impl State {
@@ -424,8 +426,63 @@ impl State {
             });
 
             heading(ui, &pal, tr("Taskbar meter"));
+            let mut taskbar_on = env.settings.taskbar != TaskbarStyle::Off;
             let mut meter_on = env.settings.tray != TrayStyle::Off;
             card(ui, &pal, |rows| {
+                if rows.toggle(
+                    tr("Show live status on the taskbar"),
+                    Some(tr("Animated graphs or level bars right on the taskbar. Drag horizontally to reposition, right-click for options.")),
+                    &mut taskbar_on,
+                ) {
+                    if taskbar_on {
+                        env.settings.taskbar = self.last_taskbar.unwrap_or(TaskbarStyle::Graph);
+                    } else {
+                        self.last_taskbar = Some(env.settings.taskbar);
+                        env.settings.taskbar = TaskbarStyle::Off;
+                    }
+                    changed = true;
+                }
+                rows.enabled = taskbar_on;
+                let mut tb_style = if taskbar_on {
+                    env.settings.taskbar
+                } else {
+                    self.last_taskbar.unwrap_or(TaskbarStyle::Graph)
+                };
+                let tb_styles: Vec<TaskbarStyle> = TaskbarStyle::ALL
+                    .into_iter()
+                    .filter(|s| *s != TaskbarStyle::Off)
+                    .collect();
+                if rows.choice("taskbar-style", tr("Taskbar style"), &mut tb_style, &tb_styles, |t| tr(t.label())) {
+                    env.settings.taskbar = tb_style;
+                    changed = true;
+                }
+                if taskbar_on
+                    && env.settings.taskbar_offset_x != 0
+                    && rows.action(tr("Taskbar position"), None, tr("Reset"))
+                {
+                    env.settings.taskbar_offset_x = 0;
+                    changed = true;
+                }
+
+                rows.enabled = taskbar_on || meter_on;
+                rows.row(
+                    tr("Displayed metrics"),
+                    Some(tr("Choose which resources appear on the taskbar status bar and tray meter.")),
+                    false,
+                    |ui| {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let m = &mut env.settings.meter_metrics;
+                            changed |= metric_chip(ui, &pal, tr("Network"), pal.network, &mut m.network);
+                            changed |= metric_chip(ui, &pal, "CPU", pal.cpu, &mut m.cpu);
+                            changed |= metric_chip(ui, &pal, "GPU", pal.gpu, &mut m.gpu);
+                            changed |= metric_chip(ui, &pal, tr("Memory"), pal.memory, &mut m.memory);
+                            changed |= metric_chip(ui, &pal, tr("Disk"), pal.disk, &mut m.disk);
+                        });
+                    },
+                );
+
+                rows.enabled = true;
                 if rows.toggle(
                     tr("Show the meter by the clock"),
                     Some(tr("CPU, memory, GPU and disk at the end of the taskbar. Hidden? Open the ^ menu there and drag the meter onto the taskbar.")),
@@ -455,7 +512,7 @@ impl State {
                     self.autostart = autostart;
                     env.actions.push(Action::SetAutostart(autostart));
                 }
-                rows.enabled = meter_on;
+                rows.enabled = meter_on || taskbar_on;
                 changed |= rows.toggle(
                     tr("Keep running when the window is closed"),
                     Some(tr("The window reopens instantly from the meter. Ctrl+Q quits completely.")),
@@ -644,6 +701,42 @@ fn on_card(ui: &mut Ui, pal: &Palette) {
     let w = &mut ui.visuals_mut().widgets;
     w.inactive.weak_bg_fill = pal.surface;
     w.inactive.bg_fill = pal.surface;
+}
+
+/// Toggle chip with a coloured resource dot for selecting displayed taskbar / tray metrics.
+fn metric_chip(ui: &mut Ui, pal: &Palette, label: &str, color: Color32, on: &mut bool) -> bool {
+    let fill = if *on {
+        color.gamma_multiply(if pal.dark { 0.24 } else { 0.16 })
+    } else {
+        pal.surface
+    };
+    let border = if *on { color } else { pal.border };
+    let text_col = if *on { pal.text } else { pal.text_dim };
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot, _) = ui.allocate_exact_size(vec2(7.0, 14.0), Sense::hover());
+                ui.painter().circle_filled(
+                    dot.center(),
+                    3.2,
+                    if *on { color } else { pal.axis },
+                );
+                ui.label(RichText::new(label).size(12.0).color(text_col));
+            });
+        })
+        .response
+        .interact(Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        true
+    } else {
+        false
+    }
 }
 
 fn heading(ui: &mut Ui, pal: &Palette, text: &str) {

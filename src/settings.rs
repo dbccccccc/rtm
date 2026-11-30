@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 pub enum Tab {
@@ -117,6 +120,81 @@ impl TrayStyle {
     }
 }
 
+/// What is shown directly on the Windows taskbar.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TaskbarStyle {
+    Off,
+    /// Mini animated sparklines with live readings.
+    #[default]
+    Graph,
+    /// Animated level bars with live readings.
+    Bars,
+}
+
+impl TaskbarStyle {
+    pub const ALL: [TaskbarStyle; 3] = [TaskbarStyle::Graph, TaskbarStyle::Bars, TaskbarStyle::Off];
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskbarStyle::Off => "Off",
+            TaskbarStyle::Graph => "Sparkline graphs",
+            TaskbarStyle::Bars => "Level bars",
+        }
+    }
+}
+
+/// Which system resources are shown on the taskbar widget and tray meter.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(default)]
+pub struct MeterMetrics {
+    pub network: bool,
+    pub cpu: bool,
+    pub gpu: bool,
+    pub memory: bool,
+    pub disk: bool,
+}
+
+impl Default for MeterMetrics {
+    fn default() -> Self {
+        Self {
+            network: true,
+            cpu: true,
+            gpu: true,
+            memory: true,
+            disk: true,
+        }
+    }
+}
+
+impl MeterMetrics {
+    pub const BIT_NETWORK: u8 = 1 << 0;
+    pub const BIT_CPU: u8 = 1 << 1;
+    pub const BIT_GPU: u8 = 1 << 2;
+    pub const BIT_MEMORY: u8 = 1 << 3;
+    pub const BIT_DISK: u8 = 1 << 4;
+
+    pub fn any(self) -> bool {
+        self.network || self.cpu || self.gpu || self.memory || self.disk
+    }
+
+    pub fn to_bits(self) -> u8 {
+        (if self.network { Self::BIT_NETWORK } else { 0 })
+            | (if self.cpu { Self::BIT_CPU } else { 0 })
+            | (if self.gpu { Self::BIT_GPU } else { 0 })
+            | (if self.memory { Self::BIT_MEMORY } else { 0 })
+            | (if self.disk { Self::BIT_DISK } else { 0 })
+    }
+
+    pub fn from_bits(bits: u8) -> Self {
+        Self {
+            network: bits & Self::BIT_NETWORK != 0,
+            cpu: bits & Self::BIT_CPU != 0,
+            gpu: bits & Self::BIT_GPU != 0,
+            memory: bits & Self::BIT_MEMORY != 0,
+            disk: bits & Self::BIT_DISK != 0,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum CpuGraphMode {
     #[default]
@@ -144,6 +222,12 @@ pub struct Settings {
     pub details_columns: Vec<String>,
     /// Live meter in the notification area.
     pub tray: TrayStyle,
+    /// Embedded live status bar on the Windows taskbar.
+    pub taskbar: TaskbarStyle,
+    /// Which metrics are displayed in the taskbar status bar and tray meter.
+    pub meter_metrics: MeterMetrics,
+    /// User horizontal drag offset (in physical pixels) relative to default taskbar dock position.
+    pub taskbar_offset_x: i32,
     /// Closing the window keeps the program (and the meter) running.
     pub close_to_tray: bool,
     pub welcome_seen: bool,
@@ -169,6 +253,9 @@ impl Default for Settings {
             monitor_gpu: true,
             details_columns: Vec::new(),
             tray: TrayStyle::Meter,
+            taskbar: TaskbarStyle::Graph,
+            meter_metrics: MeterMetrics::default(),
+            taskbar_offset_x: 0,
             close_to_tray: true,
             welcome_seen: false,
             tray_hint_shown: false,
@@ -193,6 +280,7 @@ impl Settings {
     }
 
     pub fn load() -> Settings {
+        let _g = SETTINGS_LOCK.lock().ok();
         std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -200,8 +288,24 @@ impl Settings {
     }
 
     pub fn save(&self) {
+        let _g = SETTINGS_LOCK.lock().ok();
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(Self::path(), json);
         }
+    }
+
+    /// Atomically load, mutate, and save settings on disk (used when the taskbar/tray menu
+    /// changes an option while the main window may be hidden).
+    pub fn update_on_disk(f: impl FnOnce(&mut Settings)) -> Settings {
+        let _g = SETTINGS_LOCK.lock().ok();
+        let mut s: Settings = std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|txt| serde_json::from_str(&txt).ok())
+            .unwrap_or_default();
+        f(&mut s);
+        if let Ok(json) = serde_json::to_string_pretty(&s) {
+            let _ = std::fs::write(Self::path(), json);
+        }
+        s
     }
 }

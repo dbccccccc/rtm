@@ -7,9 +7,10 @@
 
 use crate::collector::Shared;
 use crate::i18n::tr;
-use crate::settings::{Tab, TrayStyle};
+use crate::settings::{MeterMetrics, Settings, Tab, TaskbarStyle, TrayStyle};
 use crate::sys::shell;
 use crate::sys::util::{pcwstr, wide};
+use crate::taskbar::{self, NET_RGB_DARK, fmt_net_bytes, nice_scale, sum_hist_scaled};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
@@ -26,7 +27,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
-    HICON, ICONINFO, IsIconic, IsWindowVisible, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
+    HICON, ICONINFO, IsIconic, IsWindowVisible, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
     SM_CXSMICON, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetMenuDefaultItem, SetWindowPos, ShowWindow,
@@ -49,15 +50,24 @@ const CMD_PERFORMANCE: usize = 2;
 const CMD_RUN: usize = 3;
 const CMD_AUTOSTART: usize = 4;
 const CMD_EXIT: usize = 5;
+const CMD_TOGGLE_TASKBAR: usize = 6;
+const CMD_METRIC_NET: usize = 20;
+const CMD_METRIC_CPU: usize = 21;
+const CMD_METRIC_GPU: usize = 22;
+const CMD_METRIC_MEM: usize = 23;
+const CMD_METRIC_DISK: usize = 24;
 
-/// What the tray asks the main window to do.
+/// What the tray or taskbar widget asks the main window to do.
 pub enum TrayCommand {
     Open(Option<Tab>),
     RunTask,
+    /// Settings were modified from a tray/taskbar context menu and saved to disk.
+    SettingsUpdated,
 }
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static STYLE: AtomicU8 = AtomicU8::new(0);
+static METRICS: AtomicU8 = AtomicU8::new(0x1f);
 static BALLOON: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 fn style_to_u8(s: TrayStyle) -> u8 {
@@ -78,6 +88,7 @@ pub const CPU_RGB: [u8; 3] = [0x33, 0x8c, 0xed];
 pub const MEM_RGB: [u8; 3] = [0xe7, 0x66, 0x24];
 pub const GPU_RGB: [u8; 3] = [0xe2, 0x4d, 0x8b];
 pub const DISK_RGB: [u8; 3] = [0x00, 0xa8, 0x88];
+pub const NET_RGB: [u8; 3] = NET_RGB_DARK;
 
 /// A dark rounded tile; pixels are BGRA with alpha 0 or 255 only.
 fn tile(size: usize) -> Vec<u8> {
@@ -216,14 +227,13 @@ thread_local! {
 
 struct Reading {
     id: u32,
-    label: &'static str,
     value: Option<f32>,
     hist: Vec<f32>,
     rgb: [u8; 3],
-    detail: String,
+    tip_line: String,
 }
 
-fn readings(shared: &Shared) -> Vec<Reading> {
+fn readings(shared: &Shared, metrics: MeterMetrics) -> Vec<Reading> {
     let snap = shared.snapshot();
     let p = &snap.perf;
     let disk = p
@@ -236,44 +246,85 @@ fn readings(shared: &Shared) -> Vec<Reading> {
         .iter()
         .filter(|g| g.has_counters)
         .max_by(|a, b| a.usage.total_cmp(&b.usage));
-    vec![
-        Reading {
+
+    let mut out = Vec::with_capacity(5);
+    if metrics.network && !p.nets.is_empty() {
+        let up_bytes: f64 = p.nets.iter().map(|n| n.send_bps).sum::<f64>() / 8.0;
+        let down_bytes: f64 = p.nets.iter().map(|n| n.recv_bps).sum::<f64>() / 8.0;
+        let total_hist = sum_hist_scaled(
+            p.nets
+                .iter()
+                .flat_map(|n| [n.hist_send.as_slice(), n.hist_recv.as_slice()]),
+            0.125,
+        );
+        let peak = total_hist
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max)
+            .max((up_bytes + down_bytes) as f32);
+        let scale = nice_scale(peak, 10_240.0);
+        let pct = ((up_bytes + down_bytes) as f32 / scale * 100.0).clamp(0.0, 100.0);
+        let hist: Vec<f32> = total_hist
+            .into_iter()
+            .map(|v| (v / scale * 100.0).clamp(0.0, 100.0))
+            .collect();
+        out.push(Reading {
+            id: 5,
+            value: Some(pct),
+            hist,
+            rgb: NET_RGB,
+            tip_line: format!(
+                "{}  \u{2191}{}  \u{2193}{}",
+                tr("Network"),
+                fmt_net_bytes(up_bytes),
+                fmt_net_bytes(down_bytes)
+            ),
+        });
+    }
+    if metrics.cpu {
+        out.push(Reading {
             id: 1,
-            label: "CPU",
             value: Some(p.cpu.usage),
             hist: p.cpu.hist_usage.clone(),
             rgb: CPU_RGB,
-            detail: String::new(),
-        },
-        Reading {
+            tip_line: format!("CPU  {:.0}%", p.cpu.usage),
+        });
+    }
+    if metrics.memory {
+        let pct = p.mem.used_pct();
+        out.push(Reading {
             id: 2,
-            label: tr("Memory"),
-            value: Some(p.mem.used_pct()),
+            value: Some(pct),
             hist: p.mem.hist_used_pct.clone(),
             rgb: MEM_RGB,
-            detail: format!(
-                " ({:.1} / {:.1} GB)",
+            tip_line: format!(
+                "{}  {:.0}% ({:.1} / {:.1} GB)",
+                tr("Memory"),
+                pct,
                 p.mem.in_use() as f64 / 1073741824.0,
                 p.mem.total as f64 / 1073741824.0
             ),
-        },
-        Reading {
+        });
+    }
+    if metrics.gpu {
+        out.push(Reading {
             id: 3,
-            label: "GPU",
             value: gpu.map(|g| g.usage),
             hist: gpu.map(|g| g.hist_usage.clone()).unwrap_or_default(),
             rgb: GPU_RGB,
-            detail: String::new(),
-        },
-        Reading {
+            tip_line: format!("GPU  {:.0}%", gpu.map(|g| g.usage).unwrap_or(0.0)),
+        });
+    }
+    if metrics.disk {
+        out.push(Reading {
             id: 4,
-            label: tr("Disk"),
             value: disk.map(|d| d.active_pct),
             hist: disk.map(|d| d.hist_active.clone()).unwrap_or_default(),
             rgb: DISK_RGB,
-            detail: String::new(),
-        },
-    ]
+            tip_line: format!("{}  {:.0}%", tr("Disk"), disk.map(|d| d.active_pct).unwrap_or(0.0)),
+        });
+    }
+    out
 }
 
 fn notify_data(hwnd: HWND, id: u32) -> NOTIFYICONDATAW {
@@ -312,30 +363,28 @@ impl State {
         if style == 0 {
             return;
         }
-        let all = readings(&self.shared);
+        let metrics = MeterMetrics::from_bits(METRICS.load(Ordering::Relaxed));
+        let all = readings(&self.shared, metrics);
         let present: Vec<&Reading> = all.iter().filter(|r| r.value.is_some()).collect();
 
         // (id, pixels, tooltip)
         let mut wanted: Vec<(u32, Vec<u8>, String)> = Vec::new();
         if style == 1 {
-            let bars: Vec<(f32, [u8; 3])> = present
-                .iter()
-                .map(|r| (r.value.unwrap_or(0.0) / 100.0, r.rgb))
-                .collect();
-            let mut tip = String::from("Rust Task Manager");
-            for r in &present {
-                tip.push_str(&format!(
-                    "\n{}  {:.0}%{}",
-                    r.label,
-                    r.value.unwrap_or(0.0),
-                    r.detail
-                ));
+            if !present.is_empty() {
+                let bars: Vec<(f32, [u8; 3])> = present
+                    .iter()
+                    .map(|r| (r.value.unwrap_or(0.0) / 100.0, r.rgb))
+                    .collect();
+                let mut tip = String::from("Rust Task Manager");
+                for r in &present {
+                    tip.push('\n');
+                    tip.push_str(&r.tip_line);
+                }
+                wanted.push((1, render_meter(self.icon_px, &bars), tip));
             }
-            wanted.push((1, render_meter(self.icon_px, &bars), tip));
         } else {
             for r in &present {
-                let tip = format!("{}  {:.0}%{}", r.label, r.value.unwrap_or(0.0), r.detail);
-                wanted.push((r.id, render_graph(self.icon_px, &r.hist, r.rgb), tip));
+                wanted.push((r.id, render_graph(self.icon_px, &r.hist, r.rgb), r.tip_line.clone()));
             }
         }
 
@@ -406,28 +455,46 @@ impl State {
     }
 
     fn menu(&mut self, hwnd: HWND) {
+        let cur_metrics = MeterMetrics::from_bits(METRICS.load(Ordering::Relaxed));
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            let item = |id: usize, text: &str, checked: bool| {
+            let item = |m, id: usize, text: &str, checked: bool| {
                 let w = wide(text);
                 let flags = if checked {
                     MF_STRING | MF_CHECKED
                 } else {
                     MF_STRING
                 };
-                let _ = AppendMenuW(menu, flags, id, pcwstr(&w));
+                let _ = AppendMenuW(m, flags, id, pcwstr(&w));
             };
-            item(CMD_OPEN, tr("Open Rust Task Manager"), false);
-            item(CMD_PERFORMANCE, tr("Performance"), false);
-            item(CMD_RUN, tr("Run new task\u{2026}"), false);
+            item(menu, CMD_OPEN, tr("Open Rust Task Manager"), false);
+            item(menu, CMD_PERFORMANCE, tr("Performance"), false);
+            item(menu, CMD_RUN, tr("Run new task\u{2026}"), false);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             item(
+                menu,
+                CMD_TOGGLE_TASKBAR,
+                tr("Show live status on the taskbar"),
+                taskbar::is_active(),
+            );
+            if let Ok(metrics_menu) = CreatePopupMenu() {
+                item(metrics_menu, CMD_METRIC_NET, tr("Network"), cur_metrics.network);
+                item(metrics_menu, CMD_METRIC_CPU, "CPU", cur_metrics.cpu);
+                item(metrics_menu, CMD_METRIC_GPU, "GPU", cur_metrics.gpu);
+                item(metrics_menu, CMD_METRIC_MEM, tr("Memory"), cur_metrics.memory);
+                item(metrics_menu, CMD_METRIC_DISK, tr("Disk"), cur_metrics.disk);
+                let title = wide(tr("Displayed metrics"));
+                let _ = AppendMenuW(menu, MF_POPUP, metrics_menu.0 as usize, pcwstr(&title));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            item(
+                menu,
                 CMD_AUTOSTART,
                 tr("Start with Windows"),
                 shell::autostart_enabled(),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            item(CMD_EXIT, tr("Exit"), false);
+            item(menu, CMD_EXIT, tr("Exit"), false);
             let _ = SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
 
             let mut pt = POINT::default();
@@ -454,16 +521,55 @@ impl State {
                     show_main_window();
                     (self.repaint)();
                 }
+                CMD_TOGGLE_TASKBAR => {
+                    let show = !taskbar::is_active();
+                    self.mutate_settings(hwnd, |s| {
+                        s.taskbar = if show {
+                            TaskbarStyle::Graph
+                        } else {
+                            TaskbarStyle::Off
+                        };
+                    });
+                }
+                CMD_METRIC_NET => {
+                    self.mutate_settings(hwnd, |s| s.meter_metrics.network = !s.meter_metrics.network)
+                }
+                CMD_METRIC_CPU => {
+                    self.mutate_settings(hwnd, |s| s.meter_metrics.cpu = !s.meter_metrics.cpu)
+                }
+                CMD_METRIC_GPU => {
+                    self.mutate_settings(hwnd, |s| s.meter_metrics.gpu = !s.meter_metrics.gpu)
+                }
+                CMD_METRIC_MEM => {
+                    self.mutate_settings(hwnd, |s| s.meter_metrics.memory = !s.meter_metrics.memory)
+                }
+                CMD_METRIC_DISK => {
+                    self.mutate_settings(hwnd, |s| s.meter_metrics.disk = !s.meter_metrics.disk)
+                }
                 CMD_AUTOSTART => {
                     let _ = shell::set_autostart(!shell::autostart_enabled());
                 }
                 CMD_EXIT => {
                     self.remove_all(hwnd);
+                    taskbar::shutdown();
                     exit_app(&self.shared);
                 }
                 _ => {}
             }
         }
+    }
+
+    fn mutate_settings(&mut self, hwnd: HWND, f: impl FnOnce(&mut Settings)) {
+        let updated = Settings::update_on_disk(f);
+        METRICS.store(updated.meter_metrics.to_bits(), Ordering::Relaxed);
+        taskbar::set_config(updated.taskbar, updated.meter_metrics, updated.taskbar_offset_x);
+        self.shared.set_tray_active(
+            (updated.tray != TrayStyle::Off || updated.taskbar != TaskbarStyle::Off)
+                && updated.meter_metrics.any(),
+        );
+        let _ = self.commands.send(TrayCommand::SettingsUpdated);
+        (self.repaint)();
+        self.refresh(hwnd, false);
     }
 
     fn open(&mut self, tab: Option<Tab>) {
@@ -534,10 +640,12 @@ unsafe extern "system" fn wnd_proc(
 pub fn spawn(
     shared: Arc<Shared>,
     style: TrayStyle,
+    metrics: MeterMetrics,
     commands: Sender<TrayCommand>,
     repaint: impl Fn() + Send + 'static,
 ) {
     STYLE.store(style_to_u8(style), Ordering::Relaxed);
+    METRICS.store(metrics.to_bits(), Ordering::Relaxed);
     let _ = std::thread::Builder::new()
         .name("tray".into())
         .spawn(move || unsafe {
@@ -611,8 +719,15 @@ pub fn set_style(style: TrayStyle) {
     post(WM_REFRESH);
 }
 
+pub fn set_metrics(metrics: MeterMetrics) {
+    METRICS.store(metrics.to_bits(), Ordering::Relaxed);
+    post(WM_REFRESH);
+}
+
 pub fn is_active() -> bool {
-    STYLE.load(Ordering::Relaxed) != 0 && TRAY_HWND.load(Ordering::Relaxed) != 0
+    STYLE.load(Ordering::Relaxed) != 0
+        && METRICS.load(Ordering::Relaxed) != 0
+        && TRAY_HWND.load(Ordering::Relaxed) != 0
 }
 
 /// Show a notification from the tray icon.
@@ -641,7 +756,7 @@ pub fn window_wants_frames() -> bool {
     h.0.is_null() || unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
 }
 
-fn main_window_shown() -> bool {
+pub(crate) fn main_window_shown() -> bool {
     let h = shell::main_hwnd();
     !h.0.is_null() && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
 }

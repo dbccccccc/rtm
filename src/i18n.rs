@@ -221,6 +221,7 @@ mod tests {
     fn every_string_in_the_code_is_translated() {
         let sources = [
             include_str!("app.rs"),
+            include_str!("taskbar.rs"),
             include_str!("tray.rs"),
             include_str!("install.rs"),
             include_str!("main.rs"),
@@ -294,12 +295,13 @@ mod tests {
         }
         // Text that reaches `tr` through a value rather than a literal.
         use crate::model::{Priority, ProcStatus, ServiceState, StartupSource};
-        use crate::settings::{Tab, ThemePref, TrayStyle, UpdateSpeed};
+        use crate::settings::{Tab, TaskbarStyle, ThemePref, TrayStyle, UpdateSpeed};
         let mut indirect: Vec<&str> = vec![Language::System.label(), Tab::Settings.title()];
         indirect.extend(Tab::PAGES.iter().map(|t| t.title()));
         indirect.extend(UpdateSpeed::ALL.iter().map(|s| s.label()));
         indirect.extend(ThemePref::ALL.iter().map(|s| s.label()));
         indirect.extend(TrayStyle::ALL.iter().map(|s| s.label()));
+        indirect.extend(TaskbarStyle::ALL.iter().map(|s| s.label()));
         indirect.extend(Priority::ALL.iter().map(|s| s.label()));
         indirect.extend(
             crate::ui::details::Col::ALL

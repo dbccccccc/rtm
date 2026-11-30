@@ -15,6 +15,7 @@ mod model;
 mod settings;
 mod slow;
 mod sys;
+mod taskbar;
 mod tray;
 mod ui;
 
