@@ -4,9 +4,10 @@
 //! hue, in graphs and in the heat-shaded table columns). The five hues and their order were
 //! checked for colour-vision-deficiency separation on both surfaces.
 
-use crate::settings::ThemePref;
+use crate::settings::{DEFAULT_FONT_FAMILY, FontWeight, ThemePref};
 use eframe::egui::{self, Color32, FontFamily, FontId, Stroke, TextStyle};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Resource {
@@ -237,30 +238,194 @@ fn han_kana_fonts() -> (&'static [&'static str], &'static [&'static str]) {
     }
 }
 
-/// Use the Windows UI typeface (Segoe UI) when present, with egui's fonts as fallback.
+/// Cached `(lower_title, full_path)` index from Windows' Fonts registry keys.
+fn registry_fonts(dir: &Path) -> &'static [(String, PathBuf)] {
+    static INDEX: OnceLock<Vec<(String, PathBuf)>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        use crate::sys::reg::Key;
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+        const SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
+        let mut out = Vec::new();
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            if let Some(key) = Key::open_read(root, SUBKEY) {
+                for (name, val) in key.string_values() {
+                    let clean = name
+                        .split('(')
+                        .next()
+                        .unwrap_or(&name)
+                        .trim()
+                        .to_ascii_lowercase();
+                    if clean.is_empty() || val.trim().is_empty() {
+                        continue;
+                    }
+                    let path = PathBuf::from(val.trim());
+                    let full = if path.is_absolute() {
+                        path
+                    } else {
+                        dir.join(path)
+                    };
+                    let ext = full
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase());
+                    if matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc")) {
+                        out.push((clean, full));
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Resolve regular & strong font file paths for a Windows font family + weight.
+fn resolve_custom_font(
+    dir: &Path,
+    family: &str,
+    weight: FontWeight,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let f = family.trim();
+    let lower = if f.is_empty() {
+        DEFAULT_FONT_FAMILY.to_ascii_lowercase()
+    } else {
+        f.to_ascii_lowercase()
+    };
+
+    let existing = |names: &[&str]| -> Option<PathBuf> {
+        names.iter().map(|n| dir.join(n)).find(|p| p.is_file())
+    };
+
+    // Fast paths for the most common Windows UI families.
+    if lower == "microsoft yahei ui" || lower == "microsoft yahei" || lower == "微软雅黑" {
+        return match weight {
+            FontWeight::Light => (
+                existing(&["msyhl.ttc", "msyh.ttc"]),
+                existing(&["msyh.ttc", "msyhbd.ttc"]),
+            ),
+            FontWeight::Regular | FontWeight::Medium => (
+                existing(&["msyh.ttc"]),
+                existing(&["msyhbd.ttc", "msyh.ttc"]),
+            ),
+            FontWeight::Semibold | FontWeight::Bold => (
+                existing(&["msyhbd.ttc", "msyh.ttc"]),
+                existing(&["msyhbd.ttc"]),
+            ),
+        };
+    }
+    if lower == "segoe ui" {
+        return match weight {
+            FontWeight::Light => (
+                existing(&["segoeuil.ttf", "segoeui.ttf"]),
+                existing(&["segoeui.ttf", "seguisb.ttf"]),
+            ),
+            FontWeight::Regular => (
+                existing(&["segoeui.ttf"]),
+                existing(&["seguisb.ttf", "segoeuib.ttf"]),
+            ),
+            FontWeight::Medium => (
+                existing(&["segoeui.ttf"]),
+                existing(&["seguisb.ttf", "segoeuib.ttf"]),
+            ),
+            FontWeight::Semibold => (
+                existing(&["seguisb.ttf", "segoeui.ttf"]),
+                existing(&["segoeuib.ttf", "seguisb.ttf"]),
+            ),
+            FontWeight::Bold => (
+                existing(&["segoeuib.ttf", "seguisb.ttf"]),
+                existing(&["segoeuib.ttf"]),
+            ),
+        };
+    }
+
+    // General registry lookup for any installed Windows TrueType / OpenType font.
+    let entries = registry_fonts(dir);
+    let mut reg_path: Option<PathBuf> = None;
+    let mut light_path: Option<PathBuf> = None;
+    let mut semi_path: Option<PathBuf> = None;
+    let mut bold_path: Option<PathBuf> = None;
+
+    for (title, path) in entries {
+        for part in title.split('&').map(str::trim) {
+            if part == lower {
+                if reg_path.is_none() {
+                    reg_path = Some(path.clone());
+                }
+            } else if let Some(rest) = part.strip_prefix(&lower)
+                && rest.starts_with(' ')
+            {
+                let suffix = rest.trim();
+                if suffix.contains("italic") || suffix.contains("oblique") {
+                    continue;
+                }
+                if suffix == "regular" && reg_path.is_none() {
+                    reg_path = Some(path.clone());
+                } else if (suffix.contains("light") || suffix.contains("thin"))
+                    && light_path.is_none()
+                {
+                    light_path = Some(path.clone());
+                } else if (suffix.contains("semibold") || suffix.contains("medium"))
+                    && semi_path.is_none()
+                {
+                    semi_path = Some(path.clone());
+                } else if suffix.contains("bold") && bold_path.is_none() {
+                    bold_path = Some(path.clone());
+                }
+            }
+        }
+    }
+
+    let primary = match weight {
+        FontWeight::Light => light_path.clone().or_else(|| reg_path.clone()),
+        FontWeight::Regular => reg_path.clone(),
+        FontWeight::Medium => semi_path.clone().or_else(|| reg_path.clone()),
+        FontWeight::Semibold => semi_path
+            .clone()
+            .or_else(|| bold_path.clone())
+            .or_else(|| reg_path.clone()),
+        FontWeight::Bold => bold_path
+            .clone()
+            .or_else(|| semi_path.clone())
+            .or_else(|| reg_path.clone()),
+    };
+    let strong = match weight {
+        FontWeight::Light => reg_path.or(semi_path).or(bold_path),
+        FontWeight::Regular | FontWeight::Medium => semi_path.or(bold_path).or(reg_path),
+        FontWeight::Semibold | FontWeight::Bold => bold_path.or(semi_path).or(reg_path),
+    };
+    (primary, strong)
+}
+
+/// Install the user's preferred Windows UI typeface (default: Microsoft YaHei) with CJK and
+/// egui fallback fonts.
 ///
-/// `scripts` adds system fonts for Chinese / Japanese (and / or Korean) text. An English
-/// interface only asks for them once such text actually has to be drawn.
-pub fn install_fonts(ctx: &egui::Context, scripts: u8) {
+/// `scripts` adds system fonts for Chinese / Japanese (and / or Korean) text when needed.
+pub fn install_fonts(ctx: &egui::Context, scripts: u8, font_family: &str, weight: FontWeight) {
     let mut fonts = egui::FontDefinitions::default();
-    let dir = std::path::PathBuf::from(
-        std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()),
-    )
-    .join("Fonts");
+    let dir = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()))
+        .join("Fonts");
     let fallback: Vec<String> = fonts
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
 
+    let add_path = |fonts: &mut egui::FontDefinitions, key: &str, path: &Path| -> bool {
+        if let Some(bytes) = font_file(path) {
+            fonts.font_data.insert(
+                key.to_string(),
+                Arc::new(egui::FontData::from_static(bytes)),
+            );
+            true
+        } else {
+            false
+        }
+    };
+
     // Registers the first of `files` that exists under `key`; true when one was found.
     let add = |fonts: &mut egui::FontDefinitions, key: &str, files: &[&str]| -> bool {
         for file in files {
-            if let Some(bytes) = font_file(&dir.join(file)) {
-                fonts.font_data.insert(
-                    key.to_string(),
-                    Arc::new(egui::FontData::from_static(bytes)),
-                );
+            if add_path(fonts, key, &dir.join(file)) {
                 return true;
             }
         }
@@ -269,6 +434,28 @@ pub fn install_fonts(ctx: &egui::Context, scripts: u8) {
 
     let mut regular: Vec<String> = Vec::new();
     let mut strong: Vec<String> = Vec::new();
+
+    let (primary_path, strong_path) = resolve_custom_font(&dir, font_family, weight);
+    if let Some(path) = strong_path.as_deref()
+        && add_path(&mut fonts, "primary-strong", path)
+    {
+        strong.push("primary-strong".into());
+    }
+    if let Some(path) = primary_path.as_deref()
+        && add_path(&mut fonts, "primary-regular", path)
+    {
+        regular.push("primary-regular".into());
+        strong.push("primary-regular".into());
+    }
+
+    // Default Windows fallback: Microsoft YaHei first, then Segoe UI.
+    if add(&mut fonts, "yahei-bold", &["msyhbd.ttc"]) {
+        strong.push("yahei-bold".into());
+    }
+    if add(&mut fonts, "yahei", &["msyh.ttc"]) {
+        regular.push("yahei".into());
+        strong.push("yahei".into());
+    }
     if add(&mut fonts, "segoe-ui-semibold", &["seguisb.ttf"]) {
         strong.push("segoe-ui-semibold".into());
     }

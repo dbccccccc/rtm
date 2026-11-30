@@ -8,7 +8,11 @@ use super::theme::Palette;
 use super::widgets::{chevron, help_mark, primary_button, step_mark, strong, switch};
 use super::{Action, Env};
 use crate::i18n::{Language, tr, trf};
-use crate::settings::{Tab, TaskbarStyle, ThemePref, UpdateSpeed};
+use crate::settings::{
+    DEFAULT_FONT_FAMILY, FontWeight, TASKBAR_FONT_SIZES, Tab, TaskbarClickAction, TaskbarStyle,
+    ThemePref, UpdateSpeed,
+};
+use crate::taskbar::FontSpec;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, Response, RichText, Sense,
     Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2,
@@ -33,6 +37,17 @@ pub enum Stage {
     Done,
 }
 
+#[derive(PartialEq, Eq)]
+struct PreviewKey {
+    seq: u64,
+    style: TaskbarStyle,
+    metrics: u8,
+    font: FontSpec,
+    light_tb: bool,
+    hovered: bool,
+    scale_x100: u32,
+}
+
 #[derive(Default)]
 pub struct State {
     /// Program registered for taskmgr.exe, if any (re-read at most every few seconds).
@@ -55,7 +70,7 @@ pub struct State {
     last_taskbar: Option<TaskbarStyle>,
     /// Live preview texture rendered directly by `crate::taskbar::render_preview_rgba`.
     preview_tex: Option<TextureHandle>,
-    preview_key: Option<(u64, TaskbarStyle, u8, bool, bool, u32)>,
+    preview_key: Option<PreviewKey>,
 }
 
 impl State {
@@ -459,6 +474,29 @@ impl State {
                     env.settings.taskbar = tb_style;
                     changed = true;
                 }
+                rows.enabled = true;
+                rows.row(
+                    tr("Open RTM with"),
+                    Some(tr("Choose whether a single click or double click on the taskbar meter or tray icon opens the window.")),
+                    false,
+                    |ui| {
+                        egui::ComboBox::from_id_salt("taskbar-click")
+                            .width(CONTROL_WIDTH)
+                            .selected_text(tr(env.settings.taskbar_click.label()))
+                            .show_ui(ui, |ui| {
+                                for opt in TaskbarClickAction::ALL {
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut env.settings.taskbar_click,
+                                            opt,
+                                            tr(opt.label()),
+                                        )
+                                        .changed();
+                                }
+                            });
+                    },
+                );
+                rows.enabled = taskbar_on;
                 if taskbar_on
                     && env.settings.taskbar_offset_x != 0
                     && rows.action(tr("Taskbar position"), None, tr("Reset"))
@@ -485,6 +523,70 @@ impl State {
                     },
                 );
 
+                rows.enabled = true;
+                rows.row(
+                    tr("Font"),
+                    Some(tr("Font family for the taskbar meter and interface. Defaults to Microsoft YaHei UI.")),
+                    false,
+                    |ui| {
+                        let current = if env.settings.font_family.trim().is_empty() {
+                            DEFAULT_FONT_FAMILY.to_string()
+                        } else {
+                            env.settings.font_family.clone()
+                        };
+                        egui::ComboBox::from_id_salt("font-family")
+                            .width(CONTROL_WIDTH)
+                            .selected_text(&current)
+                            .height(260.0)
+                            .show_ui(ui, |ui| {
+                                for face in crate::taskbar::available_fonts() {
+                                    if ui
+                                        .selectable_label(current.eq_ignore_ascii_case(face), face)
+                                        .clicked()
+                                    {
+                                        env.settings.font_family = face.clone();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        if !current.eq_ignore_ascii_case(DEFAULT_FONT_FAMILY)
+                            && ui.button(tr("Reset")).clicked()
+                        {
+                            env.settings.font_family = DEFAULT_FONT_FAMILY.to_string();
+                            changed = true;
+                        }
+                    },
+                );
+                changed |= rows.choice(
+                    "font-weight",
+                    tr("Font weight"),
+                    &mut env.settings.font_weight,
+                    &FontWeight::ALL,
+                    |w| tr(w.label()),
+                );
+                rows.enabled = taskbar_on;
+                rows.row(tr("Font size"), None, false, |ui| {
+                    let cur_sz = env.settings.taskbar_font_size.clamp(10, 15);
+                    egui::ComboBox::from_id_salt("taskbar-font-size")
+                        .width(CONTROL_WIDTH)
+                        .selected_text(format!("{cur_sz} px"))
+                        .show_ui(ui, |ui| {
+                            for sz in TASKBAR_FONT_SIZES {
+                                if ui
+                                    .selectable_value(
+                                        &mut env.settings.taskbar_font_size,
+                                        sz,
+                                        format!("{sz} px"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+
+                let preview_font = FontSpec::from_settings(env.settings);
                 rows.line();
                 self.taskbar_preview(
                     rows.ui,
@@ -492,6 +594,7 @@ impl State {
                     env.snap,
                     tb_style,
                     env.settings.meter_metrics,
+                    &preview_font,
                     taskbar_on,
                 );
             });
@@ -562,6 +665,7 @@ impl State {
     }
 
     /// Live preview that renders directly via the taskbar overlay's own pixel renderer.
+    #[allow(clippy::too_many_arguments)]
     fn taskbar_preview(
         &mut self,
         ui: &mut Ui,
@@ -569,6 +673,7 @@ impl State {
         snap: &crate::model::Snapshot,
         style: TaskbarStyle,
         metrics: crate::settings::MeterMetrics,
+        font: &FontSpec,
         enabled: bool,
     ) {
         ui.add_space(8.0);
@@ -627,17 +732,19 @@ impl State {
         let scale = ui.ctx().pixels_per_point().clamp(1.0, 3.0);
         let scale_x100 = (scale * 100.0).round() as u32;
         let hovered = enabled && ui.rect_contains_pointer(strip_rect);
-        let key = (
-            snap.seq,
+        let key = PreviewKey {
+            seq: snap.seq,
             style,
-            metrics.to_bits(),
+            metrics: metrics.to_bits(),
+            font: font.clone(),
             light_tb,
             hovered,
             scale_x100,
-        );
-        if self.preview_key != Some(key) || self.preview_tex.is_none() {
-            let (w, h, rgba) =
-                crate::taskbar::render_preview_rgba(style, metrics, snap, light_tb, hovered, scale);
+        };
+        if self.preview_key.as_ref() != Some(&key) || self.preview_tex.is_none() {
+            let (w, h, rgba) = crate::taskbar::render_preview_rgba(
+                style, metrics, font, snap, light_tb, hovered, scale,
+            );
             let image = egui::ColorImage::from_rgba_premultiplied([w, h], &rgba);
             match &mut self.preview_tex {
                 Some(tex) => tex.set(image, TextureOptions::LINEAR),

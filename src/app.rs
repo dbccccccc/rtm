@@ -4,7 +4,7 @@
 use crate::collector::{self, Shared};
 use crate::i18n::{tr, trf};
 use crate::model::{ProcKind, Snapshot};
-use crate::settings::{Settings, Tab, TaskbarStyle, UpdateSpeed};
+use crate::settings::{FontWeight, Settings, Tab, TaskbarStyle, UpdateSpeed};
 use crate::sys::{self, process, services, shell, startup, users};
 use crate::taskbar;
 use crate::tray::{self, TrayCommand};
@@ -103,6 +103,7 @@ pub struct App {
     /// Fonts for Chinese / Japanese / Korean text are loaded the first time such text shows up.
     cjk_loaded: u8,
     cjk_checked: u64,
+    loaded_font: (String, FontWeight),
 }
 
 /// Start-up overrides from the command line.
@@ -196,7 +197,7 @@ impl App {
         } else {
             theme::SCRIPT_HAN_KANA
         };
-        theme::install_fonts(ctx, ui_scripts);
+        theme::install_fonts(ctx, ui_scripts, &settings.font_family, settings.font_weight);
         theme::apply(ctx, theme_override.unwrap_or(settings.theme));
 
         // The tray and a second instance need our window handle to show / hide the window.
@@ -231,15 +232,11 @@ impl App {
             repaint.request_repaint()
         });
         let repaint = ctx.clone();
-        taskbar::spawn(
-            shared.clone(),
-            settings.taskbar,
-            settings.meter_metrics,
-            settings.taskbar_offset_x,
-            tray_tx,
-            move || repaint.request_repaint(),
-        );
+        taskbar::spawn(shared.clone(), &settings, tray_tx, move || {
+            repaint.request_repaint()
+        });
         let (jobs_tx, jobs_rx) = channel();
+        let loaded_font = (settings.font_family.clone(), settings.font_weight);
         Self {
             shared,
             sampler_thread: Some(handle),
@@ -269,6 +266,7 @@ impl App {
             remind_takeover: settings.welcome_seen,
             cjk_loaded: ui_scripts,
             cjk_checked: 0,
+            loaded_font,
             settings,
         }
     }
@@ -324,15 +322,25 @@ impl App {
     fn apply_settings(&mut self, ctx: &egui::Context) {
         let language_before = crate::i18n::lang();
         crate::i18n::set_language(self.settings.language);
-        if crate::i18n::lang() != language_before {
+        let lang_changed = crate::i18n::lang() != language_before;
+        let font_changed = self.loaded_font.0 != self.settings.font_family
+            || self.loaded_font.1 != self.settings.font_weight;
+        if lang_changed {
             if crate::i18n::lang() != crate::i18n::Lang::En {
                 self.cjk_loaded |= theme::SCRIPT_HAN_KANA;
             }
-            // Also when going back to English: the font decides regional character shapes.
-            theme::install_fonts(ctx, self.cjk_loaded);
             // Text that was put together for the previous language.
             self.vitals.0 = u64::MAX;
             self.procs.invalidate();
+        }
+        if lang_changed || font_changed {
+            theme::install_fonts(
+                ctx,
+                self.cjk_loaded,
+                &self.settings.font_family,
+                self.settings.font_weight,
+            );
+            self.loaded_font = (self.settings.font_family.clone(), self.settings.font_weight);
         }
         theme::apply(ctx, self.settings.theme);
         self.shared.set_speed(
@@ -343,11 +351,7 @@ impl App {
         let meter_active =
             self.settings.taskbar != TaskbarStyle::Off && self.settings.meter_metrics.any();
         self.shared.set_tray_active(meter_active);
-        taskbar::set_config(
-            self.settings.taskbar,
-            self.settings.meter_metrics,
-            self.settings.taskbar_offset_x,
-        );
+        taskbar::set_config(&self.settings);
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             if self.settings.always_on_top {
                 egui::WindowLevel::AlwaysOnTop
@@ -1078,6 +1082,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.window_fill().to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let pal = Palette::of(&ctx);
@@ -1177,7 +1185,12 @@ impl eframe::App for App {
             let needed = theme::scripts_needed(&snap);
             if needed & !self.cjk_loaded != 0 {
                 self.cjk_loaded |= needed;
-                theme::install_fonts(&ctx, self.cjk_loaded);
+                theme::install_fonts(
+                    &ctx,
+                    self.cjk_loaded,
+                    &self.settings.font_family,
+                    self.settings.font_weight,
+                );
             }
         }
 

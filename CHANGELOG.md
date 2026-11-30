@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0
+
+Added
+- Font customization in Settings: pick any installed Windows TrueType font (defaulting to Microsoft YaHei UI), font weight (`Light 300` through `Bold 700`), and taskbar font size (`10–15 px`), with instant live preview and hot-reload across both the taskbar status bar and main window.
+- Single-click / double-click open mode option (`Open RTM with`) for both the taskbar status bar and tray icon while preserving horizontal drag repositioning.
+
+Changed
+- Default Windows typeface switched to Microsoft YaHei UI (`msyh.ttc`) across the taskbar overlay, hover card, and main interface for crisp unified CJK and Latin rendering.
+
+Fixed
+- Fixed blurry/bloated taskbar and tooltip text on light Windows taskbars by switching to ClearType hinting with polarity-aware black-on-white / white-on-black DIB rasterization and fringe-free grayscale coverage blending.
+- Matched `eframe` viewport clear color to the active theme's window fill to prevent dark flash frames in light mode.
+
 ## 0.4.0
 
 Added
