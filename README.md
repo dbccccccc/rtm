@@ -192,7 +192,7 @@ src/sys/           everything that calls Windows
 src/app.rs         window shell, navigation, dialogs, executing actions
 src/ui/            one file per page, plus theme and drawing helpers
 ```
-
+感谢Linux.do的经验
 ## License
 
 MIT, see [LICENSE](LICENSE).
