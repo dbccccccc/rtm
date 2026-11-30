@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.3.0
+
+Added
+- Languages: English, Simplified Chinese (简体中文) and Japanese (日本語). Follows the Windows
+  display language, or choose one in Settings; the switch is immediate. Terms match Windows' own
+  Task Manager. Setup and error messages are translated too.
+- A release workflow that builds with the standard toolchain, signs `rtm.exe` when signing is
+  configured, and publishes a SHA-256 checksum and a build attestation with every release.
+- `docs/windows-security-warnings.md`: what each Windows warning means, how to check a download,
+  what the program does and does not do, and how to get releases signed.
+
+- Settings, redone: short labels with switches and choices in five groups (General, Taskbar
+  meter, Behavior, Advanced, About). Explanations moved behind a "?" or were removed.
+- One clear way to make it the Task Manager: **Use as my Task Manager**, on the first-run card
+  and at the top of Settings, showing what is done and what is left, with **Undo** afterwards.
+  A single dismissible reminder appears from the second start on; "Not now" ends it for good.
+- Taking over or giving back Ctrl+Shift+Esc no longer needs a restart as administrator: Windows
+  asks for permission once and a short helper (`rtm --taskmgr=use|restore`) changes the one
+  registry value.
+
+Changed
+- Uninstalling no longer starts a hidden command prompt to delete the program folder. The
+  program moves its own file out of the way and removes the folder itself. That script was the
+  kind of thing security software is right to distrust.
+- Complete version information (publisher, copyright, description) in the executable, and an
+  application manifest that carries the real version.
+- System fonts are mapped into memory instead of being read, so a Chinese or Japanese font no
+  longer adds tens of megabytes to the program's own memory. Bold text uses the bold face of
+  those fonts.
+- Send / receive rates on the Performance page are shown with arrows.
+
 ## 0.2.0
 
 Added

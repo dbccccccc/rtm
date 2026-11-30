@@ -13,11 +13,28 @@ fn main() {
     res.set("FileDescription", "Rust Task Manager");
     res.set("InternalName", "rtm.exe");
     res.set("OriginalFilename", "rtm.exe");
+    // Complete version information: security tools and the Windows "Details" tab show these,
+    // and a program that says nothing about itself looks like it has something to hide.
+    res.set("CompanyName", "Rust Task Manager contributors");
+    res.set(
+        "LegalCopyright",
+        "Copyright (c) Rust Task Manager contributors. MIT License.",
+    );
+    res.set(
+        "Comments",
+        "Open-source replacement for Windows Task Manager. Source: see the project page.",
+    );
     // asInvoker: start without a UAC prompt; the app offers "Restart as administrator".
-    res.set_manifest(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    let version = format!(
+        "{}.{}.{}.0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
+    let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity type="win32" name="RustTaskManager" version="0.1.0.0"/>
+  <assemblyIdentity type="win32" name="RustTaskManager" version="@VERSION@" processorArchitecture="*"/>
+  <description>Rust Task Manager</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -43,8 +60,9 @@ fn main() {
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </asmv3:windowsSettings>
   </asmv3:application>
-</assembly>"#,
-    );
+</assembly>"#
+        .replace("@VERSION@", &version);
+    res.set_manifest(&manifest);
     if let Err(e) = res.compile() {
         // Don't fail the build if no resource compiler is installed; the app still works,
         // it just has no embedded icon/manifest.

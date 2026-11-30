@@ -9,6 +9,7 @@ use super::widgets::{
     leaf_icon, strong,
 };
 use super::{Action, Env, header_cell, matches, toggle_sort};
+use crate::i18n::{tr, trf};
 use crate::model::{Proc, ProcKey, ProcKind, ProcStatus};
 use eframe::egui::{self, Sense, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
@@ -89,9 +90,9 @@ impl Default for State {
 
 fn kind_label(kind: ProcKind) -> &'static str {
     match kind {
-        ProcKind::App => "Apps",
-        ProcKind::Background => "Background processes",
-        ProcKind::Windows => "Windows processes",
+        ProcKind::App => tr("Apps"),
+        ProcKind::Background => tr("Background processes"),
+        ProcKind::Windows => tr("Windows processes"),
     }
 }
 
@@ -104,6 +105,11 @@ fn status_rank(s: ProcStatus) -> u8 {
 }
 
 impl State {
+    /// Rebuild the view on the next frame (the language changed, for example).
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
     fn rebuild(&mut self, env: &Env) {
         let snap = env.snap;
         let mut index: HashMap<String, usize> = HashMap::new();
@@ -137,9 +143,12 @@ impl State {
                         .map(|s| s.display.to_string())
                         .unwrap_or_else(|| first.to_string());
                     if p.services.len() == 1 {
-                        format!("Service Host: {display}")
+                        trf("Service Host: {0}", &[&display])
                     } else {
-                        format!("Service Host: {display} (+{})", p.services.len() - 1)
+                        trf(
+                            "Service Host: {0} (+{1})",
+                            &[&display, &(p.services.len() - 1)],
+                        )
                     }
                 } else {
                     p.display_name().to_string()
@@ -332,15 +341,15 @@ impl State {
         let pids = self.selected_pids(env);
         let has_sel = !pids.is_empty();
         // Right-to-left layout: the last command comes first.
-        ui.menu_button("View", |ui| {
+        ui.menu_button(tr("View"), |ui| {
             if ui
-                .checkbox(&mut env.settings.group_by_type, "Group by type")
+                .checkbox(&mut env.settings.group_by_type, tr("Group by type"))
                 .changed()
             {
                 self.dirty = true;
             }
             ui.separator();
-            if ui.button("Expand all").clicked() {
+            if ui.button(tr("Expand all")).clicked() {
                 self.expanded = self
                     .groups
                     .iter()
@@ -350,7 +359,7 @@ impl State {
                 self.dirty = true;
                 ui.close();
             }
-            if ui.button("Collapse all").clicked() {
+            if ui.button(tr("Collapse all")).clicked() {
                 self.expanded.clear();
                 self.dirty = true;
                 ui.close();
@@ -362,12 +371,14 @@ impl State {
             .add_enabled(
                 can_throttle,
                 egui::Button::new(if efficient {
-                    "Leave efficiency mode"
+                    tr("Leave efficiency mode")
                 } else {
-                    "Efficiency mode"
+                    tr("Efficiency mode")
                 }),
             )
-            .on_hover_text("Lower the priority and power use of the selected process")
+            .on_hover_text(tr(
+                "Lower the priority and power use of the selected process",
+            ))
             .clicked()
         {
             env.actions.push(Action::Efficiency {
@@ -376,7 +387,7 @@ impl State {
             });
         }
         if ui
-            .add_enabled(has_sel, egui::Button::new("End task"))
+            .add_enabled(has_sel, egui::Button::new(tr("End task")))
             .clicked()
         {
             env.actions.push(Action::EndProcesses {
@@ -385,7 +396,7 @@ impl State {
                 confirm: false,
             });
         }
-        if ui.button("Run new task").clicked() {
+        if ui.button(tr("Run new task")).clicked() {
             env.actions.push(Action::RunTaskDialog);
         }
     }
@@ -459,12 +470,12 @@ impl State {
         table
             .header(44.0, |mut h| {
                 h.col(|ui| {
-                    if header_cell(ui, &pal, "Name", None, false, sorted(Col::Name)) {
+                    if header_cell(ui, &pal, tr("Name"), None, false, sorted(Col::Name)) {
                         sort_click = Some(Col::Name);
                     }
                 });
                 h.col(|ui| {
-                    if header_cell(ui, &pal, "Status", None, false, sorted(Col::Status)) {
+                    if header_cell(ui, &pal, tr("Status"), None, false, sorted(Col::Status)) {
                         sort_click = Some(Col::Status);
                     }
                 });
@@ -475,24 +486,24 @@ impl State {
                 });
                 h.col(|ui| {
                     let top = format!("{:.0}%", perf.mem.used_pct());
-                    if header_cell(ui, &pal, "Memory", Some(&top), true, sorted(Col::Memory)) {
+                    if header_cell(ui, &pal, tr("Memory"), Some(&top), true, sorted(Col::Memory)) {
                         sort_click = Some(Col::Memory);
                     }
                 });
                 h.col(|ui| {
                     let top = if has_disk_perf { format!("{disk_total:.0}%") } else { "\u{2013}".to_string() };
-                    if header_cell(ui, &pal, "Disk", Some(&top), true, sorted(Col::Disk)) {
+                    if header_cell(ui, &pal, tr("Disk"), Some(&top), true, sorted(Col::Disk)) {
                         sort_click = Some(Col::Disk);
                     }
                 });
                 h.col(|ui| {
                     let rect = ui.max_rect();
-                    if header_cell(ui, &pal, "Network", Some(&fmt_bits(net_total)), true, sorted(Col::Network)) {
+                    if header_cell(ui, &pal, tr("Network"), Some(&fmt_bits(net_total)), true, sorted(Col::Network)) {
                         sort_click = Some(Col::Network);
                     }
                     if !snap.net_tracing {
                         ui.interact(rect, ui.scope_id().with("net-tip"), Sense::hover()).on_hover_text(
-                            "The total is always shown. Per-process network use needs administrator rights:\nuse \"Restart as administrator\" at the bottom of the window.",
+                            tr("The total is always shown. Per-process network use needs administrator rights:\nuse \"Restart as administrator\" at the bottom of the window."),
                         );
                     }
                 });
@@ -557,22 +568,22 @@ impl State {
                             let pids: Vec<(u32, String)> =
                                 g.procs.iter().map(|&i| (snap.procs[i].pid, snap.procs[i].name.to_string())).collect();
                             resp.context_menu(|ui| {
-                                if g.expandable && ui.button(if open { "Collapse" } else { "Expand" }).clicked() {
+                                if g.expandable && ui.button(if open { tr("Collapse") } else { tr("Expand") }).clicked() {
                                     toggle = Some(g.key.clone());
                                     ui.close();
                                 }
                                 let window = g.procs.iter().find_map(|&i| snap.procs[i].windows.first());
                                 if let Some(w) = window
-                                    && ui.button("Switch to").clicked() {
+                                    && ui.button(tr("Switch to")).clicked() {
                                         env.actions.push(Action::SwitchTo(w.hwnd));
                                         ui.close();
                                     }
-                                if ui.button("End task").clicked() {
+                                if ui.button(tr("End task")).clicked() {
                                     env.actions.push(Action::EndProcesses { pids: pids.clone(), tree: false, confirm: false });
                                     ui.close();
                                 }
                                 if g.kind != ProcKind::Windows {
-                                    let label = if g.efficiency { "Leave efficiency mode" } else { "Efficiency mode" };
+                                    let label = if g.efficiency { tr("Leave efficiency mode") } else { tr("Efficiency mode") };
                                     if ui.button(label).clicked() {
                                         env.actions.push(Action::Efficiency { pids: pids.clone(), on: !g.efficiency });
                                         ui.close();
@@ -614,11 +625,11 @@ impl State {
                             }
                             resp.context_menu(|ui| {
                                 if let Some(w) = p.windows.first()
-                                    && ui.button("Switch to").clicked() {
+                                    && ui.button(tr("Switch to")).clicked() {
                                         env.actions.push(Action::SwitchTo(w.hwnd));
                                         ui.close();
                                     }
-                                if ui.button("End task").clicked() {
+                                if ui.button(tr("End task")).clicked() {
                                     env.actions.push(Action::EndProcesses {
                                         pids: vec![(p.pid, p.name.to_string())],
                                         tree: false,
@@ -627,7 +638,7 @@ impl State {
                                     ui.close();
                                 }
                                 if p.kind != ProcKind::Windows {
-                                    let label = if p.efficiency { "Leave efficiency mode" } else { "Efficiency mode" };
+                                    let label = if p.efficiency { tr("Leave efficiency mode") } else { tr("Efficiency mode") };
                                     if ui.button(label).clicked() {
                                         env.actions.push(Action::Efficiency { pids: vec![(p.pid, p.name.to_string())], on: !p.efficiency });
                                         ui.close();
@@ -647,7 +658,7 @@ impl State {
                             });
                             row.col(|ui| {
                                 if w.hung {
-                                    cell_text(ui, "Not responding", pal.critical);
+                                    cell_text(ui, tr("Not responding"), pal.critical);
                                 }
                             });
                             for _ in 0..5 {
@@ -658,7 +669,7 @@ impl State {
                                 env.actions.push(Action::SwitchTo(w.hwnd));
                             }
                             resp.context_menu(|ui| {
-                                if ui.button("Switch to").clicked() {
+                                if ui.button(tr("Switch to")).clicked() {
                                     env.actions.push(Action::SwitchTo(w.hwnd));
                                     ui.close();
                                 }
@@ -678,15 +689,15 @@ impl State {
                             }
                             let resp = row.response();
                             resp.context_menu(|ui| {
-                                if ui.button("Stop").clicked() {
+                                if ui.button(tr("Stop")).clicked() {
                                     env.actions.push(Action::ServiceStop(name.to_string()));
                                     ui.close();
                                 }
-                                if ui.button("Restart").clicked() {
+                                if ui.button(tr("Restart")).clicked() {
                                     env.actions.push(Action::ServiceRestart(name.to_string()));
                                     ui.close();
                                 }
-                                if ui.button("Open Services").clicked() {
+                                if ui.button(tr("Open Services")).clicked() {
                                     env.actions.push(Action::GoToServices(p.pid));
                                     ui.close();
                                 }
@@ -714,14 +725,14 @@ impl State {
 
 fn status_cell(ui: &mut Ui, status: ProcStatus, efficiency: bool, pal: &super::theme::Palette) {
     match status {
-        ProcStatus::NotResponding => cell_text(ui, "Not responding", pal.critical),
-        ProcStatus::Suspended => cell_text(ui, "Suspended", pal.text_dim),
+        ProcStatus::NotResponding => cell_text(ui, tr("Not responding"), pal.critical),
+        ProcStatus::Suspended => cell_text(ui, tr("Suspended"), pal.text_dim),
         ProcStatus::Running => {
             if efficiency {
                 let (r, resp) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
                 leaf_icon(ui.painter(), r.center(), pal.good);
-                resp.on_hover_text("Efficiency mode");
-                cell_text(ui, "Efficiency mode", pal.text_dim);
+                resp.on_hover_text(tr("Efficiency mode"));
+                cell_text(ui, tr("Efficiency mode"), pal.text_dim);
             }
         }
     }
@@ -729,22 +740,25 @@ fn status_cell(ui: &mut Ui, status: ProcStatus, efficiency: bool, pal: &super::t
 
 /// Menu entries shared by group and process rows.
 fn proc_menu_tail(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, single: bool) {
-    if single && ui.button("Create memory dump file").clicked() {
+    if single && ui.button(tr("Create memory dump file")).clicked() {
         actions.push(Action::Dump(p.pid, p.name.to_string()));
         ui.close();
     }
-    if ui.button("Go to details").clicked() {
+    if ui.button(tr("Go to details")).clicked() {
         actions.push(Action::GoToDetails(p.key()));
         ui.close();
     }
     if ui
-        .add_enabled(!p.exe.is_empty(), egui::Button::new("Open file location"))
+        .add_enabled(
+            !p.exe.is_empty(),
+            egui::Button::new(tr("Open file location")),
+        )
         .clicked()
     {
         actions.push(Action::OpenLocation(p.exe.to_string()));
         ui.close();
     }
-    if ui.button("Search online").clicked() {
+    if ui.button(tr("Search online")).clicked() {
         actions.push(Action::SearchOnline(format!(
             "{} {}",
             p.name, p.description
@@ -752,7 +766,7 @@ fn proc_menu_tail(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, single: bool
         ui.close();
     }
     if ui
-        .add_enabled(!p.exe.is_empty(), egui::Button::new("Properties"))
+        .add_enabled(!p.exe.is_empty(), egui::Button::new(tr("Properties")))
         .clicked()
     {
         actions.push(Action::Properties(p.exe.to_string()));
@@ -777,11 +791,11 @@ pub fn proc_card(ui: &mut Ui, p: &Proc, pal: &super::theme::Palette) {
             ui.add(egui::Label::new(egui::RichText::new(value).size(12.5)).wrap());
         });
     };
-    line("Program", &format!("{} (PID {})", p.name, p.pid));
-    line("Publisher", &p.company);
-    line("Location", &p.exe);
-    line("Run by", &p.user);
-    line("Started", &fmt_time(p.start_unix));
+    line(tr("Program"), &format!("{} (PID {})", p.name, p.pid));
+    line(tr("Publisher"), &p.company);
+    line(tr("Location"), &p.exe);
+    line(tr("Run by"), &p.user);
+    line(tr("Started"), &fmt_time(p.start_unix));
     let cmd: String = if p.cmdline.chars().count() > 260 {
         format!(
             "{}\u{2026}",
@@ -790,18 +804,20 @@ pub fn proc_card(ui: &mut Ui, p: &Proc, pal: &super::theme::Palette) {
     } else {
         p.cmdline.to_string()
     };
-    line("Command", &cmd);
+    line(tr("Command"), &cmd);
     if !p.resolved {
         ui.label(
-            egui::RichText::new("Details are still being read\u{2026}")
+            egui::RichText::new(tr("Details are still being read\u{2026}"))
                 .color(pal.text_dim)
                 .size(12.5),
         );
     } else if p.exe.is_empty() && p.pid > 4 {
         ui.label(
-            egui::RichText::new("Windows only shares this program's details with administrators.")
-                .color(pal.text_dim)
-                .size(12.5),
+            egui::RichText::new(tr(
+                "Windows only shares this program's details with administrators.",
+            ))
+            .color(pal.text_dim)
+            .size(12.5),
         );
     }
 }

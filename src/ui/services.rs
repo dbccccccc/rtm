@@ -2,6 +2,7 @@
 
 use super::widgets::{cell_text, right_text, status_label};
 use super::{Action, Env, ci_cmp, header_cell, matches, toggle_sort};
+use crate::i18n::{tr, trf};
 use crate::model::{Service, ServiceState};
 use eframe::egui::{self, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
@@ -57,25 +58,28 @@ impl State {
             .unwrap_or(false);
         let name = sel.map(|s| s.name.to_string());
         if ui
-            .button("Open Services")
-            .on_hover_text("Open the Windows Services console")
+            .button(tr("Open Services"))
+            .on_hover_text(tr("Open the Windows Services console"))
             .clicked()
         {
             env.actions.push(Action::OpenServicesConsole);
         }
         if ui
-            .add_enabled(running, egui::Button::new("Restart"))
+            .add_enabled(running, egui::Button::new(tr("Restart")))
             .clicked()
         {
             env.actions
                 .push(Action::ServiceRestart(name.clone().unwrap_or_default()));
         }
-        if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+        if ui
+            .add_enabled(running, egui::Button::new(tr("Stop")))
+            .clicked()
+        {
             env.actions
                 .push(Action::ServiceStop(name.clone().unwrap_or_default()));
         }
         if ui
-            .add_enabled(stopped, egui::Button::new("Start"))
+            .add_enabled(stopped, egui::Button::new(tr("Start")))
             .clicked()
         {
             env.actions
@@ -156,12 +160,12 @@ impl State {
         table
             .header(28.0, |mut h| {
                 for (label, col, right) in [
-                    ("Name", Col::Name, false),
+                    (tr("Name"), Col::Name, false),
                     ("PID", Col::Pid, true),
-                    ("Description", Col::Description, false),
-                    ("Status", Col::Status, false),
-                    ("Group", Col::Group, false),
-                    ("Startup type", Col::Startup, false),
+                    (tr("Description"), Col::Description, false),
+                    (tr("Status"), Col::Status, false),
+                    (tr("Group"), Col::Group, false),
+                    (tr("Startup type"), Col::Startup, false),
                 ] {
                     h.col(|ui| {
                         if header_cell(ui, &pal, label, None, right, sorted(col)) {
@@ -198,10 +202,10 @@ impl State {
                             ServiceState::Stopped => pal.axis,
                             _ => pal.warning,
                         };
-                        status_label(ui, color, s.state.label(), pal.text);
+                        status_label(ui, color, tr(s.state.label()), pal.text);
                     });
                     row.col(|ui| cell_text(ui, &s.group, pal.text));
-                    row.col(|ui| cell_text(ui, &s.start_type, pal.text));
+                    row.col(|ui| cell_text(ui, tr(&s.start_type), pal.text));
 
                     let resp = row.response();
                     if resp.clicked() || resp.secondary_clicked() {
@@ -212,7 +216,7 @@ impl State {
                         if ui
                             .add_enabled(
                                 s.state == ServiceState::Stopped,
-                                egui::Button::new("Start"),
+                                egui::Button::new(tr("Start")),
                             )
                             .clicked()
                         {
@@ -222,7 +226,7 @@ impl State {
                         if ui
                             .add_enabled(
                                 s.state == ServiceState::Running && s.can_stop,
-                                egui::Button::new("Stop"),
+                                egui::Button::new(tr("Stop")),
                             )
                             .clicked()
                         {
@@ -232,7 +236,7 @@ impl State {
                         if ui
                             .add_enabled(
                                 s.state == ServiceState::Running && s.can_stop,
-                                egui::Button::new("Restart"),
+                                egui::Button::new(tr("Restart")),
                             )
                             .clicked()
                         {
@@ -240,19 +244,19 @@ impl State {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Open Services").clicked() {
+                        if ui.button(tr("Open Services")).clicked() {
                             env.actions.push(Action::OpenServicesConsole);
                             ui.close();
                         }
-                        if ui.button("Search online").clicked() {
-                            env.actions.push(Action::SearchOnline(format!(
-                                "{} {} service",
-                                s.name, s.display
+                        if ui.button(tr("Search online")).clicked() {
+                            env.actions.push(Action::SearchOnline(trf(
+                                "{0} {1} service",
+                                &[&s.name, &s.display],
                             )));
                             ui.close();
                         }
                         if ui
-                            .add_enabled(s.pid != 0, egui::Button::new("Go to details"))
+                            .add_enabled(s.pid != 0, egui::Button::new(tr("Go to details")))
                             .clicked()
                         {
                             if let Some(p) = env.snap.procs.iter().find(|p| p.pid == s.pid) {

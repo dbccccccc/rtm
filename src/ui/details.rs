@@ -3,6 +3,7 @@
 use super::theme::Resource;
 use super::widgets::{cell_text, fmt_bytes, fmt_cpu_time, fmt_time, heat_cell, right_text};
 use super::{Action, Env, header_cell, matches, toggle_sort};
+use crate::i18n::tr;
 use crate::model::{Priority, Proc, ProcKey, ProcStatus};
 use eframe::egui::{self, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
@@ -113,7 +114,7 @@ impl Col {
         }
     }
 
-    fn short(self) -> &'static str {
+    pub fn short(self) -> &'static str {
         match self {
             Col::Memory => "Memory",
             Col::GpuMemory => "GPU memory",
@@ -262,14 +263,14 @@ impl State {
     pub fn toolbar(&mut self, ui: &mut Ui, env: &mut Env) {
         let sel = self.selected_proc(env).map(|p| (p.pid, p.name.to_string()));
         if ui
-            .button("Columns")
-            .on_hover_text("Choose which columns are shown")
+            .button(tr("Columns"))
+            .on_hover_text(tr("Choose which columns are shown"))
             .clicked()
         {
             self.choosing_columns = true;
         }
         if ui
-            .add_enabled(sel.is_some(), egui::Button::new("End task"))
+            .add_enabled(sel.is_some(), egui::Button::new(tr("End task")))
             .clicked()
             && let Some(s) = sel
         {
@@ -279,7 +280,7 @@ impl State {
                 confirm: env.settings.confirm_end_process,
             });
         }
-        if ui.button("Run new task").clicked() {
+        if ui.button(tr("Run new task")).clicked() {
             env.actions.push(Action::RunTaskDialog);
         }
     }
@@ -302,13 +303,13 @@ impl State {
         }
         let mut open = true;
         let mut changed = false;
-        egui::Window::new("Select columns")
+        egui::Window::new(tr("Select columns"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label("Columns shown on the Details page:");
+                ui.label(tr("Columns shown on the Details page:"));
                 egui::ScrollArea::vertical()
                     .max_height(380.0)
                     .show(ui, |ui| {
@@ -317,7 +318,7 @@ impl State {
                             let mut on = self.columns.contains(&col);
                             let enabled = col != Col::Name;
                             if ui
-                                .add_enabled(enabled, egui::Checkbox::new(&mut on, col.title()))
+                                .add_enabled(enabled, egui::Checkbox::new(&mut on, tr(col.title())))
                                 .changed()
                             {
                                 if on {
@@ -333,7 +334,7 @@ impl State {
                         }
                     });
                 ui.add_space(4.0);
-                if ui.button("Reset to defaults").clicked() {
+                if ui.button(tr("Reset to defaults")).clicked() {
                     self.columns = Col::DEFAULT.to_vec();
                     changed = true;
                 }
@@ -400,7 +401,7 @@ impl State {
                     for c in &columns {
                         h.col(|ui| {
                             let s = if sort.0 == *c { Some(sort.1) } else { None };
-                            if header_cell(ui, &pal, c.short(), None, c.numeric(), s) {
+                            if header_cell(ui, &pal, tr(c.short()), None, c.numeric(), s) {
                                 sort_click = Some(*c);
                             }
                         });
@@ -422,12 +423,12 @@ impl State {
                                 Col::Status => {
                                     let (text, color) = match p.status {
                                         ProcStatus::Running if p.efficiency => {
-                                            ("Efficiency mode", pal.text_dim)
+                                            (tr("Efficiency mode"), pal.text_dim)
                                         }
-                                        ProcStatus::Running => ("Running", pal.text),
-                                        ProcStatus::Suspended => ("Suspended", pal.text_dim),
+                                        ProcStatus::Running => (tr("Running"), pal.text),
+                                        ProcStatus::Suspended => (tr("Suspended"), pal.text_dim),
                                         ProcStatus::NotResponding => {
-                                            ("Not responding", pal.critical)
+                                            (tr("Not responding"), pal.critical)
                                         }
                                     };
                                     cell_text(ui, text, color);
@@ -467,14 +468,14 @@ impl State {
                                 ),
                                 Col::Threads => right_text(ui, &p.threads.to_string(), pal.text),
                                 Col::Handles => right_text(ui, &p.handles.to_string(), pal.text),
-                                Col::Priority => cell_text(ui, p.priority.label(), pal.text),
+                                Col::Priority => cell_text(ui, tr(p.priority.label()), pal.text),
                                 Col::Arch => cell_text(ui, p.arch.label(), pal.text),
                                 Col::Session => right_text(ui, &p.session.to_string(), pal.text),
                                 Col::ParentPid => right_text(ui, &p.ppid.to_string(), pal.text),
                                 Col::Elevated => cell_text(
                                     ui,
                                     match p.elevated {
-                                        Some(true) => "Yes",
+                                        Some(true) => tr("Yes"),
                                         Some(false) => "No",
                                         None => "",
                                     },
@@ -546,7 +547,7 @@ fn context_menu(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, confirm: bool)
     let me = vec![(p.pid, p.name.to_string())];
     let system = p.pid <= 4;
     if ui
-        .add_enabled(!system, egui::Button::new("End task"))
+        .add_enabled(!system, egui::Button::new(tr("End task")))
         .clicked()
     {
         actions.push(Action::EndProcesses {
@@ -557,7 +558,7 @@ fn context_menu(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, confirm: bool)
         ui.close();
     }
     if ui
-        .add_enabled(!system, egui::Button::new("End process tree"))
+        .add_enabled(!system, egui::Button::new(tr("End process tree")))
         .clicked()
     {
         actions.push(Action::EndProcesses {
@@ -572,9 +573,9 @@ fn context_menu(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, confirm: bool)
         .add_enabled(
             !system,
             egui::Button::new(if p.efficiency {
-                "Leave efficiency mode"
+                tr("Leave efficiency mode")
             } else {
-                "Efficiency mode"
+                tr("Efficiency mode")
             }),
         )
         .clicked()
@@ -586,9 +587,9 @@ fn context_menu(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, confirm: bool)
         ui.close();
     }
     ui.add_enabled_ui(!system, |ui| {
-        ui.menu_button("Set priority", |ui| {
+        ui.menu_button(tr("Set priority"), |ui| {
             for pr in Priority::ALL {
-                if ui.radio(p.priority == pr, pr.label()).clicked() {
+                if ui.radio(p.priority == pr, tr(pr.label())).clicked() {
                     actions.push(Action::SetPriority(p.pid, pr));
                     ui.close();
                 }
@@ -596,19 +597,19 @@ fn context_menu(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, confirm: bool)
         });
     });
     if ui
-        .add_enabled(!system, egui::Button::new("Set affinity\u{2026}"))
+        .add_enabled(!system, egui::Button::new(tr("Set affinity\u{2026}")))
         .clicked()
     {
         actions.push(Action::AffinityDialog(p.pid, p.name.to_string()));
         ui.close();
     }
     if p.status == ProcStatus::Suspended {
-        if ui.button("Resume").clicked() {
+        if ui.button(tr("Resume")).clicked() {
             actions.push(Action::Resume(p.pid));
             ui.close();
         }
     } else if ui
-        .add_enabled(!system, egui::Button::new("Suspend"))
+        .add_enabled(!system, egui::Button::new(tr("Suspend")))
         .clicked()
     {
         actions.push(Action::Suspend(p.pid));
@@ -616,7 +617,7 @@ fn context_menu(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, confirm: bool)
     }
     ui.separator();
     if ui
-        .add_enabled(!system, egui::Button::new("Create memory dump file"))
+        .add_enabled(!system, egui::Button::new(tr("Create memory dump file")))
         .clicked()
     {
         actions.push(Action::Dump(p.pid, p.name.to_string()));
@@ -624,13 +625,16 @@ fn context_menu(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, confirm: bool)
     }
     ui.separator();
     if ui
-        .add_enabled(!p.exe.is_empty(), egui::Button::new("Open file location"))
+        .add_enabled(
+            !p.exe.is_empty(),
+            egui::Button::new(tr("Open file location")),
+        )
         .clicked()
     {
         actions.push(Action::OpenLocation(p.exe.to_string()));
         ui.close();
     }
-    if ui.button("Search online").clicked() {
+    if ui.button(tr("Search online")).clicked() {
         actions.push(Action::SearchOnline(format!(
             "{} {}",
             p.name, p.description
@@ -638,7 +642,7 @@ fn context_menu(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, confirm: bool)
         ui.close();
     }
     if ui
-        .add_enabled(!p.exe.is_empty(), egui::Button::new("Properties"))
+        .add_enabled(!p.exe.is_empty(), egui::Button::new(tr("Properties")))
         .clicked()
     {
         actions.push(Action::Properties(p.exe.to_string()));
@@ -647,15 +651,15 @@ fn context_menu(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, confirm: bool)
     if ui
         .add_enabled(
             !p.services.is_empty(),
-            egui::Button::new("Go to service(s)"),
+            egui::Button::new(tr("Go to service(s)")),
         )
         .clicked()
     {
         actions.push(Action::GoToServices(p.pid));
         ui.close();
     }
-    ui.menu_button("Copy", |ui| {
-        if ui.button("Name").clicked() {
+    ui.menu_button(tr("Copy"), |ui| {
+        if ui.button(tr("Name")).clicked() {
             actions.push(Action::Copy(p.name.to_string()));
             ui.close();
         }
@@ -664,14 +668,14 @@ fn context_menu(ui: &mut Ui, p: &Proc, actions: &mut Vec<Action>, confirm: bool)
             ui.close();
         }
         if ui
-            .add_enabled(!p.exe.is_empty(), egui::Button::new("Image path"))
+            .add_enabled(!p.exe.is_empty(), egui::Button::new(tr("Image path")))
             .clicked()
         {
             actions.push(Action::Copy(p.exe.to_string()));
             ui.close();
         }
         if ui
-            .add_enabled(!p.cmdline.is_empty(), egui::Button::new("Command line"))
+            .add_enabled(!p.cmdline.is_empty(), egui::Button::new(tr("Command line")))
             .clicked()
         {
             actions.push(Action::Copy(p.cmdline.to_string()));

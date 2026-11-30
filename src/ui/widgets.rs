@@ -102,11 +102,11 @@ pub static SAMPLE_INTERVAL_MS: std::sync::atomic::AtomicU64 =
 
 fn fmt_span(secs: f64) -> String {
     if secs >= 120.0 {
-        format!("{:.0} minutes", secs / 60.0)
+        crate::i18n::trf("{0} minutes", &[&format!("{:.0}", secs / 60.0)])
     } else if secs.fract().abs() < 0.05 {
-        format!("{secs:.0} seconds")
+        crate::i18n::trf("{0} seconds", &[&format!("{secs:.0}")])
     } else {
-        format!("{secs:.1} seconds")
+        crate::i18n::trf("{0} seconds", &[&format!("{secs:.1}")])
     }
 }
 
@@ -261,9 +261,9 @@ impl Graph<'_> {
             }
             let ms = SAMPLE_INTERVAL_MS.load(std::sync::atomic::Ordering::Relaxed) as f64;
             let when = if from_right == 0 {
-                "now".to_string()
+                crate::i18n::tr("now").to_string()
             } else {
-                format!("{} ago", fmt_span(from_right as f64 * ms / 1000.0))
+                crate::i18n::trf("{0} ago", &[&fmt_span(from_right as f64 * ms / 1000.0)])
             };
             if lines.is_empty() {
                 return resp; // nothing was recorded that far back yet
@@ -379,6 +379,118 @@ pub fn status_label(ui: &mut Ui, color: Color32, text: &str, text_color: Color32
 
 pub fn strong(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, semibold()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------------------------
+
+/// Text colour that reads on top of the accent colour.
+fn on_accent(pal: &Palette) -> Color32 {
+    if pal.dark { pal.window } else { Color32::WHITE }
+}
+
+/// On / off switch for a setting that takes effect immediately.
+pub fn switch(ui: &mut Ui, on: &mut bool, pal: &Palette) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(38.0, 20.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, *on, ""));
+    if ui.is_rect_visible(rect) {
+        let fade = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
+        let radius = rect.height() / 2.0;
+        let p = ui.painter();
+        if *on {
+            let fill = if resp.hovered() {
+                pal.accent.gamma_multiply(0.88)
+            } else {
+                pal.accent
+            };
+            p.rect_filled(rect, radius, fade(fill));
+        } else {
+            if resp.hovered() {
+                p.rect_filled(rect, radius, fade(pal.hover));
+            }
+            p.rect_stroke(
+                rect.shrink(0.5),
+                radius,
+                Stroke::new(1.2, fade(pal.text_dim)),
+                StrokeKind::Inside,
+            );
+        }
+        let x = if *on {
+            rect.right() - radius
+        } else {
+            rect.left() + radius
+        };
+        let knob = if *on { on_accent(pal) } else { pal.text_dim };
+        p.circle_filled(pos2(x, rect.center().y), radius - 4.5, fade(knob));
+        if resp.has_focus() {
+            p.rect_stroke(
+                rect.expand(2.0),
+                radius + 2.0,
+                Stroke::new(1.0, pal.accent),
+                StrokeKind::Outside,
+            );
+        }
+    }
+    resp
+}
+
+/// The one button on a card that carries its main action.
+pub fn primary_button(ui: &mut Ui, pal: &Palette, text: &str) -> Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(14.0, 7.0);
+        let w = &mut ui.visuals_mut().widgets;
+        w.hovered.bg_stroke = Stroke::new(1.0, pal.text);
+        w.active.bg_stroke = Stroke::new(1.0, pal.text);
+        w.inactive.bg_stroke = Stroke::NONE;
+        ui.add(egui::Button::new(strong(text, 13.5).color(on_accent(pal))).fill(pal.accent))
+    })
+    .inner
+}
+
+/// A small "?" that explains a setting when the pointer rests on it.
+pub fn help_mark(ui: &mut Ui, pal: &Palette, text: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+    let color = if resp.hovered() {
+        pal.text
+    } else {
+        pal.text_dim
+    };
+    let p = ui.painter();
+    p.circle_stroke(rect.center(), 7.0, Stroke::new(1.0, color));
+    p.text(
+        rect.center() + vec2(0.0, 0.5),
+        Align2::CENTER_CENTER,
+        "?",
+        FontId::proportional(11.0),
+        color,
+    );
+    resp.on_hover_text(text)
+}
+
+/// A step that is done (filled, with a tick) or still open (a ring).
+pub fn step_mark(ui: &mut Ui, pal: &Palette, done: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+    let c = rect.center();
+    let p = ui.painter();
+    if done {
+        p.circle_filled(c, 7.5, pal.good);
+        p.add(Shape::line(
+            vec![
+                pos2(c.x - 3.4, c.y + 0.2),
+                pos2(c.x - 1.0, c.y + 2.6),
+                pos2(c.x + 3.6, c.y - 2.4),
+            ],
+            Stroke::new(1.6, Color32::WHITE),
+        ));
+    } else {
+        p.circle_stroke(c, 6.5, Stroke::new(1.3, pal.text_dim));
+    }
 }
 
 /// Expand / collapse chevron. Returns true when clicked.

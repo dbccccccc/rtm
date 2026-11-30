@@ -680,7 +680,7 @@ pub fn get_affinity(pid: u32) -> Result<Affinity, String> {
 
 pub fn set_affinity(pid: u32, mask: u64) -> Result<(), String> {
     if mask == 0 {
-        return Err("At least one processor must be selected.".into());
+        return Err(crate::i18n::tr("At least one processor must be selected.").into());
     }
     let h = open(pid, PROCESS_SET_INFORMATION)?;
     unsafe { SetProcessAffinityMask(h.raw(), mask as usize) }.map_err(|e| err_msg(&e))

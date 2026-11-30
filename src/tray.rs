@@ -6,6 +6,7 @@
 //! is why the meter keeps working while the main window is closed.
 
 use crate::collector::Shared;
+use crate::i18n::tr;
 use crate::settings::{Tab, TrayStyle};
 use crate::sys::shell;
 use crate::sys::util::{pcwstr, wide};
@@ -246,12 +247,12 @@ fn readings(shared: &Shared) -> Vec<Reading> {
         },
         Reading {
             id: 2,
-            label: "Memory",
+            label: tr("Memory"),
             value: Some(p.mem.used_pct()),
             hist: p.mem.hist_used_pct.clone(),
             rgb: MEM_RGB,
             detail: format!(
-                " ({:.1} of {:.1} GB)",
+                " ({:.1} / {:.1} GB)",
                 p.mem.in_use() as f64 / 1073741824.0,
                 p.mem.total as f64 / 1073741824.0
             ),
@@ -266,7 +267,7 @@ fn readings(shared: &Shared) -> Vec<Reading> {
         },
         Reading {
             id: 4,
-            label: "Disk",
+            label: tr("Disk"),
             value: disk.map(|d| d.active_pct),
             hist: disk.map(|d| d.hist_active.clone()).unwrap_or_default(),
             rgb: DISK_RGB,
@@ -416,17 +417,17 @@ impl State {
                 };
                 let _ = AppendMenuW(menu, flags, id, pcwstr(&w));
             };
-            item(CMD_OPEN, "Open Rust Task Manager", false);
-            item(CMD_PERFORMANCE, "Performance", false);
-            item(CMD_RUN, "Run new task\u{2026}", false);
+            item(CMD_OPEN, tr("Open Rust Task Manager"), false);
+            item(CMD_PERFORMANCE, tr("Performance"), false);
+            item(CMD_RUN, tr("Run new task\u{2026}"), false);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             item(
                 CMD_AUTOSTART,
-                "Start with Windows",
+                tr("Start with Windows"),
                 shell::autostart_enabled(),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            item(CMD_EXIT, "Exit", false);
+            item(CMD_EXIT, tr("Exit"), false);
             let _ = SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
 
             let mut pt = POINT::default();

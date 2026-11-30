@@ -5,6 +5,7 @@
 //! program Windows starts instead of Task Manager. Uninstalling undoes every one of those steps.
 //! Nothing here runs unless the user asks for it, and Windows asks for consent (UAC) first.
 
+use crate::i18n::{tr, trf};
 use crate::sys::process::{self, ProcessSampler};
 use crate::sys::reg::{self, Key};
 use crate::sys::shell;
@@ -26,6 +27,8 @@ use windows::core::Interface;
 const APP_NAME: &str = "Rust Task Manager";
 const UNINSTALL_KEY: &str =
     "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\RustTaskManager";
+const UNINSTALL_KEY_INNO: &str =
+    "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\RustTaskManager_is1";
 
 pub fn install_dir() -> PathBuf {
     let base = std::env::var_os("ProgramFiles")
@@ -53,12 +56,18 @@ pub fn running_installed_copy() -> bool {
 /// Has setup been run on this PC?
 pub fn is_installed() -> bool {
     installed_exe().is_file()
-        && Key::open(
+        && (Key::open(
             HKEY_LOCAL_MACHINE,
             UNINSTALL_KEY,
             KEY_READ | KEY_WOW64_64KEY,
         )
         .is_some()
+            || Key::open(
+                HKEY_LOCAL_MACHINE,
+                UNINSTALL_KEY_INNO,
+                KEY_READ | KEY_WOW64_64KEY,
+            )
+            .is_some())
 }
 
 fn start_menu_shortcut() -> PathBuf {
@@ -71,7 +80,7 @@ fn start_menu_shortcut() -> PathBuf {
 
 fn message(text: &str, error: bool) {
     let wtext = wide(text);
-    let wtitle = wide(&format!("{APP_NAME} Setup"));
+    let wtitle = wide(&trf("{0} Setup", &[&APP_NAME]));
     unsafe {
         MessageBoxW(
             None,
@@ -106,6 +115,19 @@ fn relaunch_elevated(args: &[String]) -> bool {
     shell::execute(&exe.to_string_lossy(), &params, Some("runas"), 0).is_ok()
 }
 
+/// Ask Windows to delete a file or an empty folder during the next restart.
+fn delete_at_restart(path: &Path) {
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+    let w = wide(&path.to_string_lossy());
+    unsafe {
+        let _ = MoveFileExW(
+            pcwstr(&w),
+            windows::core::PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        );
+    }
+}
+
 /// End other running copies of the program that would block replacing or deleting its files.
 fn stop_running_copies(paths: &[&Path]) {
     let mut sampler = ProcessSampler::new(1);
@@ -136,7 +158,7 @@ fn create_shortcut(link: &Path, target: &Path) -> Result<(), String> {
         shell_link
             .SetPath(pcwstr(&wtarget))
             .map_err(|e| crate::sys::util::err_msg(&e))?;
-        let wdesc = wide("See and manage what is running on this PC");
+        let wdesc = wide(tr("See and manage what is running on this PC"));
         let _ = shell_link.SetDescription(pcwstr(&wdesc));
         let file: IPersistFile = shell_link
             .cast()
@@ -181,7 +203,10 @@ pub fn install(args: &[String]) -> i32 {
             0
         } else {
             if !quiet {
-                message("Setup needs administrator rights and was cancelled.", true);
+                message(
+                    tr("Setup needs administrator rights and was cancelled."),
+                    true,
+                );
             }
             1
         };
@@ -193,10 +218,14 @@ pub fn install(args: &[String]) -> i32 {
         let target = installed_exe();
         stop_running_copies(&[&target]);
         std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+            .map_err(|e| trf("Could not create {0}: {1}", &[&dir.display(), &e]))?;
         if !same_path(&source, &target) {
-            std::fs::copy(&source, &target)
-                .map_err(|e| format!("Could not copy the program to {}: {e}", target.display()))?;
+            std::fs::copy(&source, &target).map_err(|e| {
+                trf(
+                    "Could not copy the program to {0}: {1}",
+                    &[&target.display(), &e],
+                )
+            })?;
         }
         register_uninstaller(&target)?;
         // A missing shortcut is an inconvenience, not a failed installation.
@@ -212,12 +241,15 @@ pub fn install(args: &[String]) -> i32 {
             if !quiet {
                 message(
                     &if replace {
-                        format!(
-                            "{APP_NAME} is installed.\n\nCtrl+Shift+Esc and \"Task Manager\" in the taskbar menu now open it. \
-                             Windows Task Manager is untouched and comes back when you uninstall, or when you switch this off in Settings."
+                        trf(
+                            "{0} is installed.\n\nCtrl+Shift+Esc and \"Task Manager\" in the taskbar menu now open it. Windows Task Manager is untouched and comes back when you uninstall, or when you switch this off in Settings.",
+                            &[&APP_NAME],
                         )
                     } else {
-                        format!("{APP_NAME} is installed. You will find it in the Start menu.")
+                        trf(
+                            "{0} is installed. You will find it in the Start menu.",
+                            &[&APP_NAME],
+                        )
                     },
                     false,
                 );
@@ -229,7 +261,7 @@ pub fn install(args: &[String]) -> i32 {
         }
         Err(e) => {
             if !quiet {
-                message(&format!("Setup could not finish.\n\n{e}"), true);
+                message(&trf("Setup could not finish.\n\n{0}", &[&e]), true);
             } else {
                 eprintln!("{e}");
             }
@@ -253,7 +285,7 @@ pub fn uninstall(args: &[String]) -> i32 {
     if shell::replacement_is(&target_s)
         && let Err(e) = shell::set_task_manager_replacement(None)
     {
-        problems.push(format!("Task Manager registration: {e}"));
+        problems.push(trf("Task Manager registration: {0}", &[&e]));
     }
     // "Start with Windows" of the current user, if it points at the installed copy.
     if shell::autostart_command()
@@ -267,7 +299,7 @@ pub fn uninstall(args: &[String]) -> i32 {
     }
     let _ = std::fs::remove_file(start_menu_shortcut());
     if let Err(e) = reg::delete_tree(HKEY_LOCAL_MACHINE, UNINSTALL_KEY) {
-        problems.push(format!("Installed apps entry: {e}"));
+        problems.push(trf("Installed apps entry: {0}", &[&e]));
     }
     if purge {
         let _ = std::fs::remove_dir_all(crate::settings::data_dir());
@@ -275,42 +307,51 @@ pub fn uninstall(args: &[String]) -> i32 {
 
     stop_running_copies(&[&target]);
     let dir = install_dir();
+    let mut restart_needed = false;
     let running_from_dir = std::env::current_exe()
         .map(|e| e.starts_with(&dir))
         .unwrap_or(false);
-    if running_from_dir {
-        // A running program cannot delete its own file: let the command processor remove the
-        // folder a moment after we have exited.
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // cmd.exe has its own quoting rules, so the command line is passed through untouched:
-        // with /C "...", cmd strips the outer pair of quotes and keeps the inner ones.
-        let script = format!(
-            "ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"",
-            dir.display()
-        );
-        let _ = std::process::Command::new("cmd.exe")
-            .raw_arg(format!("/C \"{script}\""))
-            .current_dir(std::env::temp_dir())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    } else if dir.exists()
+    if running_from_dir && let Ok(me) = std::env::current_exe() {
+        // A running program cannot delete its own file, but Windows lets it be moved. Park it
+        // in the temp folder and ask Windows to delete it at the next restart; after that the
+        // program folder is an ordinary folder that can be removed right away. No helper
+        // process and no script is involved.
+        let parked = std::env::temp_dir().join(format!("rtm-removed-{}.exe", std::process::id()));
+        if std::fs::rename(&me, &parked).is_ok() {
+            delete_at_restart(&parked);
+        } else {
+            // The temp folder is on another drive: leave the file and let Windows remove it,
+            // and then the folder, at the next restart.
+            delete_at_restart(&me);
+            delete_at_restart(&dir);
+            restart_needed = true;
+        }
+    }
+    if dir.exists()
         && let Err(e) = std::fs::remove_dir_all(&dir)
+        && !restart_needed
     {
         problems.push(format!("{}: {e}", dir.display()));
     }
 
     if !quiet {
         if problems.is_empty() {
-            message(
-                &format!("{APP_NAME} was removed. Windows Task Manager is the Task Manager again."),
-                false,
+            let mut text = trf(
+                "{0} was removed. Windows Task Manager is the Task Manager again.",
+                &[&APP_NAME],
             );
+            if restart_needed {
+                text.push_str("\n\n");
+                text.push_str(tr(
+                    "The program folder will be removed the next time Windows restarts.",
+                ));
+            }
+            message(&text, false);
         } else {
             message(
-                &format!(
-                    "{APP_NAME} was removed, with these leftovers:\n\n{}",
-                    problems.join("\n")
+                &trf(
+                    "{0} was removed, with these leftovers:\n\n{1}",
+                    &[&APP_NAME, &(problems.join("\n"))],
                 ),
                 true,
             );

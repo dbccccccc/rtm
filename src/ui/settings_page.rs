@@ -1,23 +1,55 @@
-//! Settings page, including the efficiency read-out.
+//! Settings page, and everything that invites the user to make this their Task Manager:
+//! the card on top of the page, the first-run card and the one-line reminder.
+//!
+//! The page is built from cards of rows: what a setting is on the left, its switch or choice
+//! on the right. Explanations live behind a small "?" instead of in paragraphs.
 
-use super::widgets::strong;
+use super::theme::Palette;
+use super::widgets::{chevron, help_mark, primary_button, step_mark, strong, switch};
 use super::{Action, Env};
+use crate::i18n::{Language, tr, trf};
 use crate::settings::{Tab, ThemePref, TrayStyle, UpdateSpeed};
-use eframe::egui::{self, RichText, Ui};
-use std::time::Instant;
+use eframe::egui::{self, Align, Layout, Response, RichText, Sense, Stroke, Ui, vec2};
+use std::time::{Duration, Instant};
 
 /// UI frames drawn per second (x10), averaged over five seconds.
 pub static FRAMES_PER_SEC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+const ROW_HEIGHT: f32 = 42.0;
+const CONTROL_WIDTH: f32 = 200.0;
+const PAGE_WIDTH: f32 = 640.0;
+
+/// How far this copy is from being the Task Manager that Windows opens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    /// Running as a loose file, and Ctrl+Shift+Esc opens something else.
+    NotInstalled,
+    /// Installed, but Ctrl+Shift+Esc still opens something else.
+    Installed,
+    /// Ctrl+Shift+Esc opens Rust Task Manager.
+    Done,
+}
 
 #[derive(Default)]
 pub struct State {
     /// Program registered for taskmgr.exe, if any (re-read at most every few seconds).
     pub replacement: Option<String>,
+    /// This very file is the registered program.
     pub replacing: bool,
+    /// Ctrl+Shift+Esc opens Rust Task Manager: this file or the installed copy.
+    pub ours: bool,
     pub autostart: bool,
     pub installed: bool,
     pub installed_copy: bool,
     checked: Option<Instant>,
+    /// A change handed to the elevated helper that has not shown up yet: the wanted value of
+    /// `ours`, and when to stop waiting for it.
+    expecting: Option<(bool, Instant)>,
+    advanced_open: bool,
+    timings_open: bool,
+    explain_open: bool,
+    /// Meter style to return to when the meter is switched back on.
+    last_tray: Option<TrayStyle>,
 }
 
 impl State {
@@ -27,207 +59,758 @@ impl State {
 
     /// Re-read what Windows has registered (cheap, and at most every few seconds).
     pub fn refresh(&mut self) {
-        if self
-            .checked
-            .map(|t| t.elapsed().as_secs() < 4)
-            .unwrap_or(false)
-        {
+        let every = if self.expecting.is_some() {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(4)
+        };
+        if self.checked.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         self.replacement = crate::sys::shell::task_manager_replacement();
         self.replacing = crate::sys::shell::is_replacing_task_manager();
+        self.ours = self.replacing
+            || crate::sys::shell::replacement_is(
+                &crate::install::installed_exe().to_string_lossy(),
+            );
         self.autostart = crate::sys::shell::autostart_enabled();
         self.installed = crate::install::is_installed();
         self.installed_copy = crate::install::running_installed_copy();
         self.checked = Some(Instant::now());
     }
 
+    pub fn stage(&self) -> Stage {
+        if self.ours {
+            Stage::Done
+        } else if self.installed {
+            Stage::Installed
+        } else {
+            Stage::NotInstalled
+        }
+    }
+
+    /// The elevated helper was asked to make Ctrl+Shift+Esc ours (`true`) or to give it back.
+    pub fn expect(&mut self, ours: bool) {
+        self.expecting = Some((ours, Instant::now() + Duration::from_secs(12)));
+        self.checked = None;
+    }
+
+    pub fn is_expecting(&self) -> bool {
+        self.expecting.is_some()
+    }
+
+    /// While a change by the helper is awaited: `Some(Ok(value))` once Windows shows it,
+    /// `Some(Err(()))` when it did not happen in time, `None` to keep waiting.
+    pub fn poll_expected(&mut self) -> Option<Result<bool, ()>> {
+        let (want, deadline) = self.expecting?;
+        self.refresh();
+        if self.ours == want {
+            self.expecting = None;
+            Some(Ok(want))
+        } else if Instant::now() > deadline {
+            self.expecting = None;
+            Some(Err(()))
+        } else {
+            None
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // "Use as my Task Manager": Settings card, first-run card, reminder
+    // -----------------------------------------------------------------------------------------
+
+    /// Where Ctrl+Shift+Esc goes right now, in one short sentence.
+    fn where_it_goes(&self) -> String {
+        match (&self.replacement, self.stage()) {
+            (_, Stage::Done) if self.replacing && !self.installed_copy => {
+                tr("Ctrl+Shift+Esc opens this rtm.exe. Keep the file where it is.").to_string()
+            }
+            (_, Stage::Done) => tr("Ctrl+Shift+Esc opens it.").to_string(),
+            (Some(other), _) => trf("Ctrl+Shift+Esc opens another program: {0}", &[&other]),
+            (None, Stage::Installed) => {
+                tr("Ctrl+Shift+Esc still opens Windows Task Manager.").to_string()
+            }
+            (None, _) => tr("Ctrl+Shift+Esc will open Rust Task Manager.").to_string(),
+        }
+    }
+
+    /// What "Use as my Task Manager" has to do from here.
+    fn takeover_action(&self) -> Action {
+        if self.installed_copy {
+            // Already installed and running from there: only Ctrl+Shift+Esc is missing.
+            Action::ReplaceTaskManager(true)
+        } else {
+            // Setup copies the program, registers it and takes over Ctrl+Shift+Esc.
+            Action::Install
+        }
+    }
+
+    /// The two things that make up "done", ticked or open.
+    fn steps(&self, ui: &mut Ui, pal: &Palette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            step_mark(ui, pal, self.installed);
+            ui.label(tr("Installed"));
+            ui.add_space(12.0);
+            step_mark(ui, pal, self.ours);
+            ui.label(tr("Opens with Ctrl+Shift+Esc"));
+        });
+    }
+
+    /// The main button, plus "What happens?" with the honest small print behind it.
+    fn offer(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        actions: &mut Vec<Action>,
+        decline: Option<Action>,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if primary_button(ui, pal, tr("Use as my Task Manager")).clicked() {
+                actions.push(self.takeover_action());
+            }
+            if let Some(decline) = decline
+                && ui.button(tr("Not now")).clicked()
+            {
+                actions.push(decline);
+            }
+            if ui.link(tr("What happens?")).clicked() {
+                self.explain_open = !self.explain_open;
+            }
+        });
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(tr(
+                    "Windows asks for permission first. You can undo this at any time.",
+                ))
+                .color(pal.text_dim),
+            )
+            .wrap(),
+        );
+        if self.explain_open {
+            ui.add_space(4.0);
+            let lines = [
+                tr(
+                    "The app is not signed yet, so the permission prompt says \u{201c}Unknown publisher\u{201d}.",
+                ),
+                tr("The program is copied to Program Files and added to the Start menu."),
+                tr("Windows Task Manager itself is not changed."),
+                tr("To undo, use Undo in Settings or uninstall."),
+            ];
+            for (i, line) in lines.into_iter().enumerate() {
+                if i == 1 && self.installed {
+                    continue; // already there
+                }
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (dot, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 2.0, pal.text_dim);
+                    ui.add(egui::Label::new(RichText::new(line).color(pal.text)).wrap());
+                });
+            }
+        }
+    }
+
+    /// Quiet confirmation once Ctrl+Shift+Esc is ours, with the way back next to it.
+    fn confirmed(&self, ui: &mut Ui, pal: &Palette, actions: &mut Vec<Action>, got_it: bool) {
+        split(
+            ui,
+            40.0,
+            |ui| {
+                if got_it {
+                    // The welcome card only confirms; the way back is in Settings.
+                    if primary_button(ui, pal, tr("Got it")).clicked() {
+                        actions.push(Action::DismissWelcome);
+                    }
+                    return;
+                }
+                if ui
+                    .button(tr("Undo"))
+                    .on_hover_text(tr("Give Ctrl+Shift+Esc back to Windows Task Manager"))
+                    .clicked()
+                {
+                    actions.push(Action::ReplaceTaskManager(false));
+                }
+                if !self.installed && ui.button(tr("Install")).clicked() {
+                    actions.push(Action::Install);
+                }
+            },
+            |ui| {
+                step_mark(ui, pal, true);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(
+                            strong(tr("Rust Task Manager is your Task Manager"), 14.5)
+                                .color(pal.text),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(self.where_it_goes()).color(pal.text_dim))
+                            .truncate(),
+                    );
+                });
+            },
+        );
+    }
+
+    /// Card on top of the Settings page.
+    fn takeover_card(&mut self, ui: &mut Ui, env: &mut Env) {
+        let pal = env.pal;
+        let done = self.stage() == Stage::Done;
+        egui::Frame::new()
+            .fill(if done { pal.surface_alt } else { pal.selected })
+            .stroke(Stroke::new(
+                1.0,
+                if done { pal.border } else { pal.selected },
+            ))
+            .corner_radius(8)
+            .inner_margin(if done {
+                egui::Margin::symmetric(14, 6)
+            } else {
+                egui::Margin::symmetric(16, 14)
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                on_card(ui, &pal);
+                if done {
+                    self.confirmed(ui, &pal, env.actions, false);
+                    return;
+                }
+                let title = if self.stage() == Stage::Installed {
+                    tr("One step left")
+                } else {
+                    tr("Make this your Task Manager")
+                };
+                ui.label(strong(title, 16.0).color(pal.text));
+                ui.add(
+                    egui::Label::new(RichText::new(self.where_it_goes()).color(pal.text)).wrap(),
+                );
+                ui.add_space(4.0);
+                self.steps(ui, &pal);
+                ui.add_space(8.0);
+                self.offer(ui, &pal, env.actions, None);
+            });
+    }
+
+    /// First-run card on the Processes page: the invitation, and the two things worth knowing.
+    pub fn welcome_card(&mut self, ui: &mut Ui, pal: &Palette, actions: &mut Vec<Action>) {
+        self.refresh();
+        let done = self.stage() == Stage::Done;
+        egui::Frame::new()
+            .fill(pal.surface_alt)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .outer_margin(egui::Margin { left: 6, right: 10, top: 2, bottom: 8 })
+            .show(ui, |ui| {
+                // Exactly as wide as the page: text wraps instead of pushing the table aside.
+                ui.set_width(ui.available_width());
+                on_card(ui, pal);
+                ui.label(strong(tr("Welcome to Rust Task Manager"), 16.0).color(pal.text));
+                if done {
+                    self.confirmed(ui, pal, actions, true);
+                } else {
+                    let line = if self.stage() == Stage::Installed {
+                        self.where_it_goes()
+                    } else {
+                        tr("Make it the Task Manager that opens with Ctrl+Shift+Esc.").to_string()
+                    };
+                    ui.add(egui::Label::new(RichText::new(line).color(pal.text)).wrap());
+                    ui.add_space(6.0);
+                    self.offer(ui, pal, actions, Some(Action::DismissWelcome));
+                }
+
+                ui.add_space(8.0);
+                let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, pal.border));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let mut on = self.autostart;
+                    let toggled = switch(ui, &mut on, pal).changed();
+                    let label = ui.add(egui::Label::new(tr("Start with Windows")).sense(Sense::click()));
+                    if toggled || label.clicked() {
+                        self.autostart = !self.autostart;
+                        actions.push(Action::SetAutostart(self.autostart));
+                    }
+                });
+                let dim = |t: &str| egui::Label::new(RichText::new(t).color(pal.text_dim)).wrap();
+                ui.add(dim(tr(
+                    "The meter sits by the clock. Hidden? Open the ^ menu at the end of the taskbar and drag it onto the taskbar.",
+                )));
+                ui.add(dim(tr("F1 shows the keyboard shortcuts.")));
+            });
+    }
+
+    /// One slim line above a page while this is not the Task Manager yet. "Not now" ends it
+    /// for good. Returns false when there is nothing to show.
+    pub fn reminder(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        actions: &mut Vec<Action>,
+        margin: egui::Margin,
+    ) -> bool {
+        self.refresh();
+        if self.stage() == Stage::Done || self.is_expecting() {
+            return false;
+        }
+        egui::Frame::new()
+            .fill(pal.selected)
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(12, 5))
+            .outer_margin(margin)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                on_card(ui, pal);
+                split(
+                    ui,
+                    30.0,
+                    |ui| {
+                        if ui.button(tr("Not now")).clicked() {
+                            actions.push(Action::DismissTakeoverPrompt);
+                        }
+                        if primary_button(ui, pal, tr("Use as my Task Manager")).clicked() {
+                            actions.push(self.takeover_action());
+                        }
+                    },
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr("Open Rust Task Manager with Ctrl+Shift+Esc?"))
+                                    .color(pal.text),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(tr(
+                            "Windows asks for permission first. You can undo this at any time.",
+                        ));
+                    },
+                );
+            });
+        true
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The page
+    // -----------------------------------------------------------------------------------------
+
     pub fn show(&mut self, ui: &mut Ui, env: &mut Env) {
         self.refresh();
         let pal = env.pal;
         let mut changed = false;
-        let section = |ui: &mut Ui, text: &str| {
-            ui.add_space(14.0);
-            ui.label(strong(text, 15.0).color(pal.text));
-            ui.add_space(2.0);
-        };
-        let hint = |ui: &mut Ui, text: &str| {
-            ui.label(RichText::new(text).color(pal.text_dim).size(12.5));
-        };
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_max_width(680.0);
+            // Leave room for the scroll bar, and keep lines short on a wide window.
+            ui.set_max_width((ui.available_width() - 14.0).min(PAGE_WIDTH));
+            ui.add_space(2.0);
+            self.takeover_card(ui, env);
 
-            section(ui, "General");
-            egui::Grid::new("general").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-                ui.label("Default start page");
-                egui::ComboBox::from_id_salt("start-page").selected_text(env.settings.default_tab.title()).show_ui(ui, |ui| {
-                    for t in Tab::PAGES {
-                        changed |= ui.selectable_value(&mut env.settings.default_tab, t, t.title()).changed();
-                    }
+            heading(ui, &pal, tr("General"));
+            card(ui, &pal, |rows| {
+                let name = |l: Language| if l == Language::System { tr(l.label()) } else { l.label() };
+                changed |= rows.choice("language", tr("Language"), &mut env.settings.language, &Language::ALL, name);
+                changed |= rows.choice("theme", tr("Theme"), &mut env.settings.theme, &ThemePref::ALL, |t| tr(t.label()));
+                changed |= rows.choice("start-page", tr("Start page"), &mut env.settings.default_tab, &Tab::PAGES, |t| {
+                    tr(t.title())
                 });
-                ui.end_row();
-
-                ui.label("Real-time update speed");
-                egui::ComboBox::from_id_salt("speed").selected_text(env.settings.update_speed.label()).show_ui(ui, |ui| {
-                    for s in UpdateSpeed::ALL {
-                        changed |= ui.selectable_value(&mut env.settings.update_speed, s, s.label()).changed();
-                    }
+                changed |= rows.choice("speed", tr("Update speed"), &mut env.settings.update_speed, &UpdateSpeed::ALL, |s| {
+                    tr(s.label())
                 });
-                ui.end_row();
-
-                ui.label("App theme");
-                egui::ComboBox::from_id_salt("theme").selected_text(env.settings.theme.label()).show_ui(ui, |ui| {
-                    for t in ThemePref::ALL {
-                        changed |= ui.selectable_value(&mut env.settings.theme, t, t.label()).changed();
-                    }
-                });
-                ui.end_row();
             });
-            ui.add_space(4.0);
-            changed |= ui.checkbox(&mut env.settings.always_on_top, "Always on top").changed();
-            changed |= ui
-                .checkbox(&mut env.settings.confirm_end_process, "Ask before ending a process on the Details page")
-                .changed();
 
-            section(ui, "Efficiency");
-            hint(
-                ui,
-                "The process list is read with one system call per refresh and stays warm in the background. \
-                 Details of new processes are looked up once, in small slices. When the window is hidden only \
-                 the cheap sources are sampled.",
-            );
-            ui.add_space(4.0);
-            changed |= ui
-                .checkbox(&mut env.settings.monitor_gpu, "Monitor GPU usage")
-                .on_hover_text("GPU counters are the most expensive source. They run on their own thread; turn them off to save a little more.")
-                .changed();
-            ui.add_space(6.0);
-            let t = &env.snap.timings;
-            ui.label(format!("Last refresh took {:.2} ms (average {:.2} ms).", t.total_ms, t.avg_ms));
-            egui::Grid::new("timings").num_columns(2).spacing([24.0, 3.0]).show(ui, |ui| {
-                for (name, ms) in &t.parts {
-                    ui.label(RichText::new(*name).color(pal.text_dim).size(12.5));
-                    ui.label(RichText::new(format!("{ms:.3} ms")).size(12.5));
-                    ui.end_row();
+            heading(ui, &pal, tr("Taskbar meter"));
+            let mut meter_on = env.settings.tray != TrayStyle::Off;
+            card(ui, &pal, |rows| {
+                if rows.toggle(
+                    tr("Show the meter by the clock"),
+                    Some(tr("CPU, memory, GPU and disk at the end of the taskbar. Hidden? Open the ^ menu there and drag the meter onto the taskbar.")),
+                    &mut meter_on,
+                ) {
+                    if meter_on {
+                        env.settings.tray = self.last_tray.unwrap_or(TrayStyle::Meter);
+                    } else {
+                        self.last_tray = Some(env.settings.tray);
+                        env.settings.tray = TrayStyle::Off;
+                    }
+                    changed = true;
+                }
+                rows.enabled = meter_on;
+                let mut style = if meter_on { env.settings.tray } else { self.last_tray.unwrap_or(TrayStyle::Meter) };
+                let styles: Vec<TrayStyle> = TrayStyle::ALL.into_iter().filter(|s| *s != TrayStyle::Off).collect();
+                if rows.choice("meter-style", tr("Meter style"), &mut style, &styles, |t| tr(t.label())) {
+                    env.settings.tray = style;
+                    changed = true;
                 }
             });
-            ui.add_space(4.0);
-            ui.label(format!(
-                "The window is redrawn {:.1} times per second (only when data or input arrives).",
-                FRAMES_PER_SEC.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0
-            ));
-            if let Some(me) = env.snap.procs.iter().find(|p| p.pid == std::process::id()) {
-                ui.label(format!(
-                    "Rust Task Manager itself: {:.1}% CPU, {:.1} MB memory, {} threads.",
-                    me.cpu,
-                    me.mem as f64 / 1048576.0,
-                    me.threads
-                ));
+
+            heading(ui, &pal, tr("Behavior"));
+            card(ui, &pal, |rows| {
+                let mut autostart = self.autostart;
+                if rows.toggle(tr("Start with Windows"), None, &mut autostart) {
+                    self.autostart = autostart;
+                    env.actions.push(Action::SetAutostart(autostart));
+                }
+                rows.enabled = meter_on;
+                changed |= rows.toggle(
+                    tr("Keep running when the window is closed"),
+                    Some(tr("The window reopens instantly from the meter. Ctrl+Q quits completely.")),
+                    &mut env.settings.close_to_tray,
+                );
+                rows.enabled = true;
+                changed |= rows.toggle(tr("Always on top"), None, &mut env.settings.always_on_top);
+                changed |= rows.toggle(
+                    tr("Confirm before ending a process"),
+                    Some(tr("Applies to \u{201c}End process\u{201d} on the Details page.")),
+                    &mut env.settings.confirm_end_process,
+                );
+            });
+
+            ui.add_space(16.0);
+            let toggled = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let arrow = chevron(ui, self.advanced_open, &pal);
+                    let label = ui.add(egui::Label::new(strong(tr("Advanced"), 13.5).color(pal.text)).sense(Sense::click()));
+                    arrow || label.clicked()
+                })
+                .inner;
+            if toggled {
+                self.advanced_open = !self.advanced_open;
             }
-            if t.pending_details > 0 {
-                hint(ui, &format!("{} processes are still waiting for their details.", t.pending_details));
-            }
-
-            section(ui, "Taskbar meter");
-            egui::Grid::new("tray").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-                ui.label("Show by the clock");
-                egui::ComboBox::from_id_salt("tray-style").selected_text(env.settings.tray.label()).show_ui(ui, |ui| {
-                    for t in TrayStyle::ALL {
-                        changed |= ui.selectable_value(&mut env.settings.tray, t, t.label()).changed();
-                    }
-                });
-                ui.end_row();
-            });
-            ui.add_space(4.0);
-            let tray_on = env.settings.tray != TrayStyle::Off;
-            changed |= ui
-                .add_enabled(tray_on, egui::Checkbox::new(&mut env.settings.close_to_tray, "Keep running when the window is closed"))
-                .on_hover_text("The meter stays, and the window reopens instantly. Use Exit in the meter's menu, or Ctrl+Q, to quit completely.")
-                .changed();
-            let mut autostart = self.autostart;
-            if ui.checkbox(&mut autostart, "Start with Windows").changed() {
-                self.autostart = autostart;
-                env.actions.push(Action::SetAutostart(autostart));
-            }
-            hint(
-                ui,
-                "Windows 11 tucks new icons away: open the ^ overflow at the end of the taskbar and drag the meter \
-                 onto the taskbar, or switch it on under Settings > Personalization > Taskbar > Other system tray icons.",
-            );
-
-            section(ui, "Installation and Ctrl+Shift+Esc");
-            hint(
-                ui,
-                "Installing copies the program to Program Files, adds it to the Start menu and to Windows' list of \
-                 installed apps, and makes Ctrl+Shift+Esc and the taskbar menu open it instead of Windows Task Manager. \
-                 Windows Task Manager itself is not changed; uninstalling restores everything.",
-            );
-            ui.add_space(4.0);
-            let status = match (&self.replacement, self.replacing) {
-                (_, true) => "Ctrl+Shift+Esc opens Rust Task Manager.".to_string(),
-                (Some(other), false) => format!("Ctrl+Shift+Esc opens another program: {other}"),
-                (None, _) => "Ctrl+Shift+Esc opens Windows Task Manager.".to_string(),
-            };
-            ui.label(if self.installed { format!("Installed. {status}") } else { format!("Not installed (running as a portable program). {status}") });
-            ui.horizontal(|ui| {
-                if !self.installed {
-                    if ui.button("Install and use as my Task Manager").clicked() {
-                        env.actions.push(Action::Install);
-                    }
-                } else if ui.button("Uninstall").clicked() {
-                    env.actions.push(Action::Uninstall);
-                }
-                if self.replacing {
-                    if ui.add_enabled(env.elevated, egui::Button::new("Give Ctrl+Shift+Esc back to Windows Task Manager")).clicked() {
-                        env.actions.push(Action::ReplaceTaskManager(false));
-                    }
-                } else if (self.installed_copy || !self.installed)
-                    && ui
-                        .add_enabled(env.elevated, egui::Button::new("Only take over Ctrl+Shift+Esc"))
-                        .on_hover_text("Without installing. Keep rtm.exe where it is afterwards.")
-                        .clicked()
-                {
-                    env.actions.push(Action::ReplaceTaskManager(true));
-                }
-                if !env.elevated && ui.button("Restart as administrator").clicked() {
-                    env.actions.push(Action::RestartElevated);
-                }
-            });
-            if !env.elevated {
-                hint(ui, "Installing asks Windows for permission. The other buttons need a restart as administrator.");
-            } else if self.replacing && !self.installed_copy {
-                hint(ui, "Give Ctrl+Shift+Esc back before moving or deleting this rtm.exe.");
+            ui.add_space(2.0);
+            if self.advanced_open {
+                changed |= self.advanced(ui, env);
             }
 
-            section(ui, "About");
-            ui.label(format!("Rust Task Manager {}", env!("CARGO_PKG_VERSION")));
-            ui.horizontal(|ui| {
-                if ui.button("Keyboard shortcuts (F1)").clicked() {
-                    env.actions.push(Action::ShowShortcuts);
-                }
-                if ui.button("Show the welcome tips again").clicked() {
-                    env.settings.welcome_seen = false;
-                    env.settings.save();
-                }
-                if ui.button("Quit").on_hover_text("Close the window and the taskbar meter (Ctrl+Q)").clicked() {
-                    env.actions.push(Action::Quit);
-                }
+            heading(ui, &pal, tr("About"));
+            card(ui, &pal, |rows| {
+                rows.value(&trf("Rust Task Manager {0}", &[&env!("CARGO_PKG_VERSION")]), "");
+                rows.line();
+                let ui = &mut *rows.ui;
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if ui.button(tr("Keyboard shortcuts")).on_hover_text("F1").clicked() {
+                        env.actions.push(Action::ShowShortcuts);
+                    }
+                    if ui.button(tr("Show tips again")).clicked() {
+                        env.actions.push(Action::ShowWelcome);
+                    }
+                    if ui.button(tr("Quit")).on_hover_text(tr("Close the window and the taskbar meter (Ctrl+Q)")).clicked() {
+                        env.actions.push(Action::Quit);
+                    }
+                });
+                ui.add_space(8.0);
             });
-            hint(
-                ui,
-                if env.elevated {
-                    "Running as administrator."
-                } else {
-                    "Running without administrator rights: per-process network use, memory composition and some \
-                     system processes are not available."
-                },
-            );
-            ui.add_space(12.0);
+            ui.add_space(16.0);
         });
 
         if changed {
             env.actions.push(Action::SettingsChanged);
         }
+    }
+
+    /// Things most people never need: what the program costs, and the installation details.
+    fn advanced(&mut self, ui: &mut Ui, env: &mut Env) -> bool {
+        let pal = env.pal;
+        let mut changed = false;
+        card(ui, &pal, |rows| {
+            changed |= rows.toggle(
+                tr("Monitor GPU usage"),
+                Some(tr(
+                    "The most expensive counters. Switch off to save a little more.",
+                )),
+                &mut env.settings.monitor_gpu,
+            );
+
+            let snap = env.snap;
+            let t = &snap.timings;
+            let cost = trf(
+                "{0} ms, average {1} ms",
+                &[&format!("{:.2}", t.total_ms), &format!("{:.2}", t.avg_ms)],
+            );
+            let mut open = self.timings_open;
+            let label = rows.row(
+                tr("Refresh cost"),
+                Some(tr("How long one refresh of all data takes.")),
+                true,
+                |ui| {
+                    if chevron(ui, open, &pal) {
+                        open = !open;
+                    }
+                    ui.label(RichText::new(cost).color(pal.text_dim));
+                },
+            );
+            if label.clicked() {
+                open = !open;
+            }
+            self.timings_open = open;
+            if open {
+                let ui = &mut *rows.ui;
+                let small = |text: String, color| RichText::new(text).color(color).size(12.5);
+                egui::Grid::new("timings")
+                    .num_columns(2)
+                    .spacing([24.0, 3.0])
+                    .show(ui, |ui| {
+                        for (name, ms) in &t.parts {
+                            ui.label(small(name.to_string(), pal.text_dim));
+                            ui.label(small(format!("{ms:.3} ms"), pal.text));
+                            ui.end_row();
+                        }
+                        ui.label(small(tr("Redraws").to_string(), pal.text_dim));
+                        let fps =
+                            FRAMES_PER_SEC.load(std::sync::atomic::Ordering::Relaxed) as f32 / 10.0;
+                        ui.label(small(
+                            trf("{0} per second", &[&format!("{fps:.1}")]),
+                            pal.text,
+                        ));
+                        ui.end_row();
+                        if let Some(me) = snap.procs.iter().find(|p| p.pid == std::process::id()) {
+                            ui.label(small(tr("This program").to_string(), pal.text_dim));
+                            ui.label(small(
+                                trf(
+                                    "{0}% CPU, {1} MB, {2} threads",
+                                    &[
+                                        &format!("{:.1}", me.cpu),
+                                        &format!("{:.1}", me.mem as f64 / 1048576.0),
+                                        &me.threads,
+                                    ],
+                                ),
+                                pal.text,
+                            ));
+                            ui.end_row();
+                        }
+                        if t.pending_details > 0 {
+                            ui.label(small(
+                                tr("Details still being read").to_string(),
+                                pal.text_dim,
+                            ));
+                            ui.label(small(trf("{0} processes", &[&t.pending_details]), pal.text));
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(10.0);
+            }
+
+            if env.elevated {
+                rows.value(tr("Running as administrator"), tr("Yes"));
+            } else if rows.action(
+                tr("Administrator rights"),
+                Some(tr("Needed for per-process network use, ending protected processes and changing services.")),
+                tr("Restart as administrator"),
+            ) {
+                env.actions.push(Action::RestartElevated);
+            }
+
+            // Registering a loose rtm.exe is only offered where it cannot clash with an
+            // installed copy.
+            if !self.ours
+                && (self.installed_copy || !self.installed)
+                && rows.action(
+                    tr("Ctrl+Shift+Esc without installing"),
+                    Some(tr(
+                        "Opens this rtm.exe. Keep the file where it is afterwards.",
+                    )),
+                    tr("Take over"),
+                )
+            {
+                env.actions.push(Action::ReplaceTaskManager(true));
+            }
+            if self.installed
+                && rows.action(
+                    tr("Remove from this PC"),
+                    Some(tr("Windows Task Manager becomes the Task Manager again.")),
+                    tr("Uninstall"),
+                )
+            {
+                env.actions.push(Action::Uninstall);
+            }
+        });
+        changed
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Building blocks
+// ---------------------------------------------------------------------------------------------
+
+/// Controls on a tinted card need a fill that differs from the card.
+fn on_card(ui: &mut Ui, pal: &Palette) {
+    let w = &mut ui.visuals_mut().widgets;
+    w.inactive.weak_bg_fill = pal.surface;
+    w.inactive.bg_fill = pal.surface;
+}
+
+fn heading(ui: &mut Ui, pal: &Palette, text: &str) {
+    ui.add_space(16.0);
+    ui.label(strong(text, 13.5).color(pal.text));
+    ui.add_space(6.0);
+}
+
+/// Lay `right` out against the right edge and give `left` whatever width remains, so that a
+/// long text is cut short instead of pushing the controls out of the card.
+fn split(ui: &mut Ui, height: f32, right: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.set_min_height(height);
+            right(ui);
+            ui.with_layout(Layout::left_to_right(Align::Center), left);
+        },
+    );
+}
+
+/// A group of settings on one rounded surface.
+fn card(ui: &mut Ui, pal: &Palette, add: impl FnOnce(&mut Rows)) {
+    egui::Frame::new()
+        .fill(pal.surface_alt)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(14, 0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            on_card(ui, pal);
+            add(&mut Rows {
+                ui,
+                pal: *pal,
+                first: true,
+                enabled: true,
+            });
+        });
+}
+
+/// The rows of a card, separated by hairlines.
+struct Rows<'a> {
+    ui: &'a mut Ui,
+    pal: Palette,
+    first: bool,
+    /// Rows added while this is false are shown greyed out.
+    enabled: bool,
+}
+
+impl Rows<'_> {
+    /// Hairline between two rows.
+    fn line(&mut self) {
+        if !self.first {
+            let (rect, _) = self
+                .ui
+                .allocate_exact_size(vec2(self.ui.available_width(), 1.0), Sense::hover());
+            self.ui.painter().hline(
+                rect.x_range(),
+                rect.center().y,
+                Stroke::new(1.0, self.pal.border),
+            );
+        }
+        self.first = false;
+    }
+
+    /// One setting: its name (and "?" explanation) on the left, `control` on the right.
+    /// Returns the response of the name, which is clickable when `clickable`.
+    fn row(
+        &mut self,
+        label: &str,
+        help: Option<&str>,
+        clickable: bool,
+        control: impl FnOnce(&mut Ui),
+    ) -> Response {
+        self.line();
+        let pal = self.pal;
+        let enabled = self.enabled;
+        let mut name = None;
+        split(
+            self.ui,
+            ROW_HEIGHT,
+            |ui| {
+                ui.add_enabled_ui(enabled, control);
+            },
+            |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    let room = ui.available_width() - if help.is_some() { 30.0 } else { 6.0 };
+                    let sense = if clickable {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    };
+                    name = Some(
+                        ui.scope(|ui| {
+                            ui.set_max_width(room.max(40.0));
+                            ui.add(
+                                egui::Label::new(RichText::new(label).color(pal.text))
+                                    .truncate()
+                                    .sense(sense),
+                            )
+                        })
+                        .inner,
+                    );
+                });
+                if let Some(help) = help {
+                    help_mark(ui, &pal, help);
+                }
+            },
+        );
+        name.expect("the row was laid out")
+    }
+
+    /// On / off. Returns true when it was switched.
+    fn toggle(&mut self, label: &str, help: Option<&str>, on: &mut bool) -> bool {
+        let pal = self.pal;
+        let mut changed = false;
+        let mut value = *on;
+        let name = self.row(label, help, true, |ui| {
+            changed = switch(ui, &mut value, &pal).changed();
+        });
+        if name.clicked() && !changed {
+            value = !value;
+            changed = true;
+        }
+        *on = value;
+        changed
+    }
+
+    /// One of a few named options. Returns true when another one was picked.
+    fn choice<T: Copy + PartialEq>(
+        &mut self,
+        id: &str,
+        label: &str,
+        value: &mut T,
+        options: &[T],
+        name: impl Fn(T) -> &'static str,
+    ) -> bool {
+        let mut changed = false;
+        self.row(label, None, false, |ui| {
+            egui::ComboBox::from_id_salt(id)
+                .width(CONTROL_WIDTH)
+                .selected_text(name(*value))
+                .show_ui(ui, |ui| {
+                    for option in options {
+                        changed |= ui.selectable_value(value, *option, name(*option)).changed();
+                    }
+                });
+        });
+        changed
+    }
+
+    /// Something to read, not to change.
+    fn value(&mut self, label: &str, text: &str) {
+        let pal = self.pal;
+        self.row(label, None, false, |ui| {
+            ui.label(RichText::new(text).color(pal.text_dim));
+        });
+    }
+
+    /// A row whose control is a button. Returns true when it was pressed.
+    fn action(&mut self, label: &str, help: Option<&str>, button: &str) -> bool {
+        let mut clicked = false;
+        self.row(label, help, false, |ui| {
+            clicked = ui.button(button).clicked();
+        });
+        clicked
     }
 }

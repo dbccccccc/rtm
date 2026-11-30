@@ -173,10 +173,74 @@ pub fn scripts_needed(snap: &crate::model::Snapshot) -> u8 {
     mask
 }
 
+/// A system font, mapped rather than read.
+///
+/// East Asian fonts are 15-30 MB each. Mapped, only the pages holding glyphs that are actually
+/// drawn get loaded, and they are shared with the file cache rather than added to our own memory.
+fn font_file(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static MAPPED: Mutex<Option<HashMap<std::path::PathBuf, &'static [u8]>>> = Mutex::new(None);
+    let mut mapped = MAPPED.lock().ok()?;
+    let mapped = mapped.get_or_insert_with(HashMap::new);
+    if let Some(bytes) = mapped.get(path) {
+        return Some(bytes);
+    }
+    // Reading is the fallback if the file cannot be mapped; the copy is kept for good, like the
+    // mapping, and made only once per file.
+    let bytes = crate::sys::util::map_file(path)
+        .or_else(|| std::fs::read(path).ok().map(|data| &*data.leak()))?;
+    mapped.insert(path.to_path_buf(), bytes);
+    Some(bytes)
+}
+
+/// Regular and bold font files for Chinese / Japanese text, best choice first.
+fn han_kana_fonts() -> (&'static [&'static str], &'static [&'static str]) {
+    use crate::i18n::Lang;
+    const SIMPLIFIED: &[&str] = &[
+        "msyh.ttc",
+        "simsun.ttc",
+        "msjh.ttc",
+        "YuGothM.ttc",
+        "meiryo.ttc",
+        "msgothic.ttc",
+    ];
+    const SIMPLIFIED_BOLD: &[&str] = &["msyhbd.ttc", "msjhbd.ttc", "YuGothB.ttc", "meiryob.ttc"];
+    const TRADITIONAL: &[&str] = &[
+        "msjh.ttc",
+        "mingliu.ttc",
+        "msyh.ttc",
+        "YuGothM.ttc",
+        "meiryo.ttc",
+        "simsun.ttc",
+    ];
+    const TRADITIONAL_BOLD: &[&str] = &["msjhbd.ttc", "msyhbd.ttc", "YuGothB.ttc", "meiryob.ttc"];
+    const JAPANESE: &[&str] = &[
+        "YuGothM.ttc",
+        "meiryo.ttc",
+        "msgothic.ttc",
+        "msyh.ttc",
+        "msjh.ttc",
+        "simsun.ttc",
+    ];
+    const JAPANESE_BOLD: &[&str] = &["YuGothB.ttc", "meiryob.ttc", "msyhbd.ttc", "msjhbd.ttc"];
+
+    // Chinese and Japanese share code points but not glyph shapes, so the font decides which
+    // regional form a character is drawn in. The interface language wins; an English interface
+    // follows the system's own language so that file and window names look native.
+    let acp = unsafe { windows::Win32::Globalization::GetACP() };
+    match (crate::i18n::lang(), acp) {
+        (Lang::Ja, _) | (Lang::En, 932) => (JAPANESE, JAPANESE_BOLD),
+        (Lang::ZhCn, _) => (SIMPLIFIED, SIMPLIFIED_BOLD),
+        (Lang::En, 950) => (TRADITIONAL, TRADITIONAL_BOLD),
+        (Lang::En, _) => (SIMPLIFIED, SIMPLIFIED_BOLD),
+    }
+}
+
 /// Use the Windows UI typeface (Segoe UI) when present, with egui's fonts as fallback.
 ///
-/// `scripts` adds a system font for Chinese / Japanese (and / or Korean) text. Those files are
-/// 10-20 MB each, so they are only loaded once such text actually needs to be drawn.
+/// `scripts` adds system fonts for Chinese / Japanese (and / or Korean) text. An English
+/// interface only asks for them once such text actually has to be drawn.
 pub fn install_fonts(ctx: &egui::Context, scripts: u8) {
     let mut fonts = egui::FontDefinitions::default();
     let dir = std::path::PathBuf::from(
@@ -189,72 +253,49 @@ pub fn install_fonts(ctx: &egui::Context, scripts: u8) {
         .cloned()
         .unwrap_or_default();
 
-    let mut extra: Vec<String> = Vec::new();
-    let mut add_first_existing = |fonts: &mut egui::FontDefinitions, key: &str, files: &[&str]| {
+    // Registers the first of `files` that exists under `key`; true when one was found.
+    let add = |fonts: &mut egui::FontDefinitions, key: &str, files: &[&str]| -> bool {
         for file in files {
-            if let Ok(bytes) = std::fs::read(dir.join(file)) {
-                fonts
-                    .font_data
-                    .insert(key.to_string(), Arc::new(egui::FontData::from_owned(bytes)));
-                extra.push(key.to_string());
-                return;
+            if let Some(bytes) = font_file(&dir.join(file)) {
+                fonts.font_data.insert(
+                    key.to_string(),
+                    Arc::new(egui::FontData::from_static(bytes)),
+                );
+                return true;
             }
         }
+        false
     };
-    if scripts & SCRIPT_HAN_KANA != 0 {
-        // Prefer the font of the system's own language so characters get their regional shapes.
-        let acp = unsafe { windows::Win32::Globalization::GetACP() };
-        let order: &[&str] = match acp {
-            950 => &[
-                "msjh.ttc",
-                "mingliu.ttc",
-                "msyh.ttc",
-                "YuGothM.ttc",
-                "meiryo.ttc",
-                "simsun.ttc",
-            ],
-            932 => &[
-                "YuGothM.ttc",
-                "meiryo.ttc",
-                "msgothic.ttc",
-                "msyh.ttc",
-                "msjh.ttc",
-                "simsun.ttc",
-            ],
-            _ => &[
-                "msyh.ttc",
-                "simsun.ttc",
-                "msjh.ttc",
-                "YuGothM.ttc",
-                "meiryo.ttc",
-                "msgothic.ttc",
-            ],
-        };
-        add_first_existing(&mut fonts, "cjk", order);
-    }
-    if scripts & SCRIPT_HANGUL != 0 {
-        add_first_existing(&mut fonts, "hangul", &["malgun.ttf", "gulim.ttc"]);
-    }
 
     let mut regular: Vec<String> = Vec::new();
-    if let Ok(bytes) = std::fs::read(dir.join("segoeui.ttf")) {
-        fonts.font_data.insert(
-            "segoe-ui".into(),
-            Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        regular.push("segoe-ui".into());
-    }
     let mut strong: Vec<String> = Vec::new();
-    if let Ok(bytes) = std::fs::read(dir.join("seguisb.ttf")) {
-        fonts.font_data.insert(
-            "segoe-ui-semibold".into(),
-            Arc::new(egui::FontData::from_owned(bytes)),
-        );
+    if add(&mut fonts, "segoe-ui-semibold", &["seguisb.ttf"]) {
         strong.push("segoe-ui-semibold".into());
     }
-    strong.extend(regular.iter().cloned());
+    if add(&mut fonts, "segoe-ui", &["segoeui.ttf"]) {
+        regular.push("segoe-ui".into());
+        strong.push("segoe-ui".into());
+    }
+    if scripts & SCRIPT_HAN_KANA != 0 {
+        let (files, bold_files) = han_kana_fonts();
+        if add(&mut fonts, "cjk-bold", bold_files) {
+            strong.push("cjk-bold".into());
+        }
+        if add(&mut fonts, "cjk", files) {
+            regular.push("cjk".into());
+            strong.push("cjk".into());
+        }
+    }
+    if scripts & SCRIPT_HANGUL != 0 {
+        if add(&mut fonts, "hangul-bold", &["malgunbd.ttf"]) {
+            strong.push("hangul-bold".into());
+        }
+        if add(&mut fonts, "hangul", &["malgun.ttf", "gulim.ttc"]) {
+            regular.push("hangul".into());
+            strong.push("hangul".into());
+        }
+    }
     for list in [&mut regular, &mut strong] {
-        list.extend(extra.iter().cloned());
         list.extend(fallback.iter().cloned());
     }
     fonts.families.insert(FontFamily::Proportional, regular);

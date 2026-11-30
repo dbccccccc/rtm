@@ -92,7 +92,10 @@ pub fn split_command(cmd: &str) -> (String, String) {
 pub fn run_task(command: &str, as_admin: bool) -> Result<(), String> {
     let (file, params) = split_command(&super::util::expand_env(command));
     if file.is_empty() {
-        return Err("Type the name of a program, folder, document or Internet resource.".into());
+        return Err(crate::i18n::tr(
+            "Type the name of a program, folder, document or Internet resource.",
+        )
+        .into());
     }
     execute(
         &file,
@@ -123,7 +126,7 @@ pub fn search_online(query: &str) -> Result<(), String> {
 /// Open Explorer with the file selected.
 pub fn open_file_location(path: &str) -> Result<(), String> {
     if path.is_empty() {
-        return Err("The file location of this item is not available.".into());
+        return Err(crate::i18n::tr("The file location of this item is not available.").into());
     }
     execute("explorer.exe", &format!("/select,\"{path}\""), None, 0)
 }
@@ -131,7 +134,7 @@ pub fn open_file_location(path: &str) -> Result<(), String> {
 /// Show the shell "Properties" dialog of a file.
 pub fn show_properties(path: &str) -> Result<(), String> {
     if path.is_empty() {
-        return Err("The file location of this item is not available.".into());
+        return Err(crate::i18n::tr("The file location of this item is not available.").into());
     }
     execute(path, "", Some("properties"), SEE_MASK_INVOKEIDLIST)
 }
