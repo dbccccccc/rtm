@@ -120,6 +120,85 @@ impl TaskbarStyle {
     }
 }
 
+/// How clicking the taskbar status bar or tray icon opens/toggles the main window.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TaskbarClickAction {
+    #[default]
+    SingleClick,
+    DoubleClick,
+}
+
+impl TaskbarClickAction {
+    pub const ALL: [TaskbarClickAction; 2] = [
+        TaskbarClickAction::SingleClick,
+        TaskbarClickAction::DoubleClick,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskbarClickAction::SingleClick => "Single click",
+            TaskbarClickAction::DoubleClick => "Double click",
+        }
+    }
+}
+
+/// Font weight used for the taskbar status bar and UI typography.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FontWeight {
+    Light,
+    #[default]
+    Regular,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+impl FontWeight {
+    pub const ALL: [FontWeight; 5] = [
+        FontWeight::Light,
+        FontWeight::Regular,
+        FontWeight::Medium,
+        FontWeight::Semibold,
+        FontWeight::Bold,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FontWeight::Light => "Light (300)",
+            FontWeight::Regular => "Regular (400)",
+            FontWeight::Medium => "Medium (500)",
+            FontWeight::Semibold => "Semibold (600)",
+            FontWeight::Bold => "Bold (700)",
+        }
+    }
+
+    /// Win32 GDI weight for labels and tooltip body text.
+    pub fn label_weight(self) -> i32 {
+        match self {
+            FontWeight::Light => 300,
+            FontWeight::Regular => 400,
+            FontWeight::Medium => 500,
+            FontWeight::Semibold => 600,
+            FontWeight::Bold => 700,
+        }
+    }
+
+    /// Win32 GDI weight for primary values and titles.
+    pub fn value_weight(self) -> i32 {
+        match self {
+            FontWeight::Light => 400,
+            FontWeight::Regular => 600,
+            FontWeight::Medium => 600,
+            FontWeight::Semibold => 700,
+            FontWeight::Bold => 800,
+        }
+    }
+}
+
+pub const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
+pub const DEFAULT_TASKBAR_FONT_SIZE: u8 = 12;
+pub const TASKBAR_FONT_SIZES: [u8; 6] = [10, 11, 12, 13, 14, 15];
+
 /// Which system resources are shown on the taskbar widget and tray meter.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(default)]
@@ -204,6 +283,14 @@ pub struct Settings {
     pub meter_metrics: MeterMetrics,
     /// User horizontal drag offset (in physical pixels) relative to default taskbar dock position.
     pub taskbar_offset_x: i32,
+    /// Single-click or double-click on the taskbar status bar / tray icon to open RTM.
+    pub taskbar_click: TaskbarClickAction,
+    /// Preferred Windows font family (defaults to Microsoft YaHei UI).
+    pub font_family: String,
+    /// Preferred font weight for the taskbar status bar and UI.
+    pub font_weight: FontWeight,
+    /// Base font size (in logical pixels, 10..=15) for the taskbar status bar.
+    pub taskbar_font_size: u8,
     /// Closing the window keeps the program (and the meter) running.
     pub close_to_tray: bool,
     pub welcome_seen: bool,
@@ -231,6 +318,10 @@ impl Default for Settings {
             taskbar: TaskbarStyle::Graph,
             meter_metrics: MeterMetrics::default(),
             taskbar_offset_x: 0,
+            taskbar_click: TaskbarClickAction::SingleClick,
+            font_family: DEFAULT_FONT_FAMILY.to_string(),
+            font_weight: FontWeight::Regular,
+            taskbar_font_size: DEFAULT_TASKBAR_FONT_SIZE,
             close_to_tray: true,
             welcome_seen: false,
             tray_hint_shown: false,

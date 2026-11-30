@@ -6,7 +6,7 @@
 
 use crate::collector::Shared;
 use crate::i18n::tr;
-use crate::settings::{Settings, Tab, TaskbarStyle};
+use crate::settings::{Settings, Tab, TaskbarClickAction, TaskbarStyle};
 use crate::sys::shell;
 use crate::sys::util::{pcwstr, wide};
 use crate::taskbar;
@@ -40,6 +40,7 @@ const WM_BALLOON: u32 = WM_APP + 3;
 const WM_SHUTDOWN: u32 = WM_APP + 4;
 
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_CONTEXTMENU: u32 = 0x007B;
 
@@ -335,11 +336,7 @@ impl State {
 
     fn mutate_settings(&mut self, f: impl FnOnce(&mut Settings)) {
         let updated = Settings::update_on_disk(f);
-        taskbar::set_config(
-            updated.taskbar,
-            updated.meter_metrics,
-            updated.taskbar_offset_x,
-        );
+        taskbar::set_config(&updated);
         self.shared
             .set_tray_active(updated.taskbar != TaskbarStyle::Off && updated.meter_metrics.any());
         let _ = self.commands.send(TrayCommand::SettingsUpdated);
@@ -369,7 +366,16 @@ unsafe extern "system" fn wnd_proc(
         match msg {
             WM_TRAY => {
                 match lparam.0 as u32 {
-                    WM_LBUTTONUP => {
+                    WM_LBUTTONUP if taskbar::click_action() == TaskbarClickAction::SingleClick => {
+                        if main_window_shown() {
+                            hide_main_window();
+                        } else {
+                            state.open(None);
+                        }
+                    }
+                    WM_LBUTTONDBLCLK
+                        if taskbar::click_action() == TaskbarClickAction::DoubleClick =>
+                    {
                         if main_window_shown() {
                             hide_main_window();
                         } else {

@@ -9,16 +9,20 @@
 use crate::collector::Shared;
 use crate::i18n::tr;
 use crate::model::{HISTORY_LEN, Snapshot};
-use crate::settings::{MeterMetrics, Settings, Tab, TaskbarStyle};
+use crate::settings::{
+    DEFAULT_FONT_FAMILY, DEFAULT_TASKBAR_FONT_SIZE, FontWeight, MeterMetrics, Settings, Tab,
+    TaskbarClickAction, TaskbarStyle,
+};
 use crate::sys::reg::Key;
 use crate::sys::shell;
-use crate::sys::util::{pcwstr, wide};
+use crate::sys::util::{from_wide_buf, pcwstr, wide};
 use crate::tray::{self, TrayCommand};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -27,29 +31,30 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, GdiFlush, GetDC, GetDeviceCaps,
-    GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromWindow, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT, ValidateRect,
+    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EnumFontFamiliesExW, FF_SWISS, GdiFlush, GetDC,
+    GetDeviceCaps, GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, LOGFONTW, LOGPIXELSX,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_TT_PRECIS, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, TRUETYPE_FONTTYPE,
+    ValidateRect,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, KEY_READ};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowExW, FindWindowW, GW_HWNDPREV, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindow, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
-    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    AppendMenuW, CS_DBLCLKS, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW, GW_HWNDPREV, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowRect, HWND_TOPMOST,
+    IDC_ARROW, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSENDCHANGING,
     SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowPos,
     ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCPAINT, WM_NULL, WM_PAINT,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCPAINT,
+    WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -86,9 +91,77 @@ static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static STYLE: AtomicU8 = AtomicU8::new(1);
 static METRICS: AtomicU8 = AtomicU8::new(0x1f);
 static OFFSET_X: AtomicI32 = AtomicI32::new(0);
+static CLICK_ACTION: AtomicU8 = AtomicU8::new(0);
 static LIGHT_TASKBAR: AtomicBool = AtomicBool::new(false);
 static LIGHT_TASKBAR_INIT: AtomicBool = AtomicBool::new(false);
 static LOGICAL_TASKBAR_H: AtomicI32 = AtomicI32::new(48);
+static FONT_GEN: AtomicU64 = AtomicU64::new(1);
+static FONT_SPEC: Mutex<Option<FontSpec>> = Mutex::new(None);
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FontSpec {
+    pub family: String,
+    pub weight: FontWeight,
+    pub size: u8,
+}
+
+impl Default for FontSpec {
+    fn default() -> Self {
+        Self {
+            family: DEFAULT_FONT_FAMILY.to_string(),
+            weight: FontWeight::Regular,
+            size: DEFAULT_TASKBAR_FONT_SIZE,
+        }
+    }
+}
+
+impl FontSpec {
+    pub fn from_settings(s: &Settings) -> Self {
+        let family = if s.font_family.trim().is_empty() {
+            DEFAULT_FONT_FAMILY.to_string()
+        } else {
+            s.font_family.trim().to_string()
+        };
+        Self {
+            family,
+            weight: s.font_weight,
+            size: s.taskbar_font_size.clamp(10, 15),
+        }
+    }
+}
+
+fn current_font_spec() -> FontSpec {
+    FONT_SPEC
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn store_font_spec(spec: FontSpec) {
+    if let Ok(mut g) = FONT_SPEC.lock()
+        && g.as_ref() != Some(&spec)
+    {
+        *g = Some(spec);
+        FONT_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn click_to_u8(a: TaskbarClickAction) -> u8 {
+    match a {
+        TaskbarClickAction::SingleClick => 0,
+        TaskbarClickAction::DoubleClick => 1,
+    }
+}
+
+/// Active click mode for opening/toggling the main window from the taskbar meter or tray icon.
+pub fn click_action() -> TaskbarClickAction {
+    if CLICK_ACTION.load(Ordering::Relaxed) == 1 {
+        TaskbarClickAction::DoubleClick
+    } else {
+        TaskbarClickAction::SingleClick
+    }
+}
 
 fn style_to_u8(s: TaskbarStyle) -> u8 {
     match s {
@@ -729,16 +802,18 @@ struct TextRaster {
     font_tip_title: HFONT,
     font_tip_body: HFONT,
     dpi_scale: f32,
+    spec: FontSpec,
 }
 
 impl TextRaster {
-    unsafe fn new(dpi_scale: f32) -> Option<Self> {
+    unsafe fn new(dpi_scale: f32, spec: FontSpec) -> Option<Self> {
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.0.is_null() {
                 return None;
             }
-            let (font_label, font_value, font_tip_title, font_tip_body) = create_fonts(dpi_scale);
+            let (font_label, font_value, font_tip_title, font_tip_body) =
+                create_fonts(dpi_scale, &spec);
             let mut r = Self {
                 dc,
                 bmp: HBITMAP::default(),
@@ -751,14 +826,15 @@ impl TextRaster {
                 font_tip_title,
                 font_tip_body,
                 dpi_scale,
+                spec,
             };
             r.ensure_size(256, 48);
             Some(r)
         }
     }
 
-    unsafe fn set_scale(&mut self, dpi_scale: f32) {
-        if (self.dpi_scale - dpi_scale).abs() < 0.02 {
+    unsafe fn set_style(&mut self, dpi_scale: f32, spec: &FontSpec) {
+        if (self.dpi_scale - dpi_scale).abs() < 0.02 && &self.spec == spec {
             return;
         }
         unsafe {
@@ -766,12 +842,13 @@ impl TextRaster {
             let _ = DeleteObject(HGDIOBJ(self.font_value.0));
             let _ = DeleteObject(HGDIOBJ(self.font_tip_title.0));
             let _ = DeleteObject(HGDIOBJ(self.font_tip_body.0));
-            let (fl, fv, ftt, ftb) = create_fonts(dpi_scale);
+            let (fl, fv, ftt, ftb) = create_fonts(dpi_scale, spec);
             self.font_label = fl;
             self.font_value = fv;
             self.font_tip_title = ftt;
             self.font_tip_body = ftb;
             self.dpi_scale = dpi_scale;
+            self.spec = spec.clone();
         }
     }
 
@@ -840,14 +917,22 @@ impl TextRaster {
             if self.bits.is_null() {
                 return;
             }
-            // Clear the scratch region to pure black.
+            // Match GDI's native ClearType gamma curve to text polarity: render dark text as
+            // black-on-white (inverted coverage) and light text as white-on-black so light-theme
+            // taskbars stay crisp instead of bloated/blurry.
+            let dark_ink =
+                (rgb[0] as u32 * 77 + rgb[1] as u32 * 150 + rgb[2] as u32 * 29) < 128 * 256;
+            let clear_byte = if dark_ink { 0xFFu8 } else { 0x00u8 };
             for row in 0..uh {
                 let row_ptr = self.bits.add(row * self.w * 4);
-                std::ptr::write_bytes(row_ptr, 0, uw * 4);
+                std::ptr::write_bytes(row_ptr, clear_byte, uw * 4);
             }
             let prev_font = SelectObject(self.dc, HGDIOBJ(font.0));
             SetBkMode(self.dc, TRANSPARENT);
-            SetTextColor(self.dc, COLORREF(0x00FF_FFFF));
+            SetTextColor(
+                self.dc,
+                COLORREF(if dark_ink { 0x0000_0000 } else { 0x00FF_FFFF }),
+            );
             let mut wide_txt: Vec<u16> = text.encode_utf16().collect();
             let mut rc = RECT {
                 left: 0,
@@ -866,7 +951,7 @@ impl TextRaster {
             // Ensure GDI finishes writing to the DIB section before CPU reads `self.bits`.
             let _ = GdiFlush();
 
-            // Composite grayscale coverage onto the premultiplied canvas.
+            // Aggregate ClearType RGB subpixel coverage into fringe-free grayscale alpha.
             for row in 0..uh {
                 let cy = y + row as i32;
                 if cy < 0 || (cy as usize) >= canvas.h {
@@ -874,7 +959,11 @@ impl TextRaster {
                 }
                 let row_slice = std::slice::from_raw_parts(self.bits.add(row * self.w * 4), uw * 4);
                 for col in 0..uw {
-                    let cov = row_slice[col * 4 + 1]; // green channel = grayscale alpha
+                    let b = row_slice[col * 4] as u32;
+                    let g = row_slice[col * 4 + 1] as u32;
+                    let r = row_slice[col * 4 + 2] as u32;
+                    let luma = ((r * 77 + g * 150 + b * 29 + 128) >> 8).min(255);
+                    let cov = if dark_ink { 255 - luma } else { luma } as u8;
                     if cov > 0 {
                         let a = ((cov as u32 * alpha as u32 + 127) / 255) as u8;
                         canvas.blend_px(x + col as i32, cy, rgb, a);
@@ -907,7 +996,7 @@ impl Drop for TextRaster {
 
 unsafe fn make_font(px_height: i32, weight: i32, face: &str) -> HFONT {
     let mut name = [0u16; 32];
-    for (dst, src) in name.iter_mut().zip(face.encode_utf16()) {
+    for (dst, src) in name.iter_mut().take(31).zip(face.encode_utf16()) {
         *dst = src;
     }
     unsafe {
@@ -923,21 +1012,108 @@ unsafe fn make_font(px_height: i32, weight: i32, face: &str) -> HFONT {
             DEFAULT_CHARSET,
             OUT_TT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY,
+            CLEARTYPE_QUALITY,
             (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
             PCWSTR(name.as_ptr()),
         )
     }
 }
 
-unsafe fn create_fonts(scale: f32) -> (HFONT, HFONT, HFONT, HFONT) {
+unsafe fn create_fonts(scale: f32, spec: &FontSpec) -> (HFONT, HFONT, HFONT, HFONT) {
+    let face = if spec.family.trim().is_empty() {
+        DEFAULT_FONT_FAMILY
+    } else {
+        spec.family.trim()
+    };
+    let base_px = spec.size.clamp(10, 15) as f32;
+    let label_w = spec.weight.label_weight();
+    let value_w = spec.weight.value_weight();
     unsafe {
-        let label = make_font((11.0 * scale).round() as i32, 400, "Segoe UI");
-        let value = make_font((12.0 * scale).round() as i32, 600, "Segoe UI Semibold");
-        let tip_title = make_font((13.0 * scale).round() as i32, 600, "Segoe UI Semibold");
-        let tip_body = make_font((12.0 * scale).round() as i32, 400, "Segoe UI");
+        let label = make_font(
+            ((base_px - 1.0).max(9.0) * scale).round() as i32,
+            label_w,
+            face,
+        );
+        let value = make_font((base_px * scale).round() as i32, value_w, face);
+        let tip_title = make_font(((base_px + 1.0) * scale).round() as i32, value_w, face);
+        let tip_body = make_font((base_px * scale).round() as i32, label_w, face);
         (label, value, tip_title, tip_body)
     }
+}
+
+/// Enumerate installed TrueType font families on Windows, pinning Microsoft YaHei UI and other
+/// crisp UI fonts at the top for quick selection.
+pub fn available_fonts() -> &'static [String] {
+    static FONTS: OnceLock<Vec<String>> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        unsafe extern "system" fn enum_cb(
+            lf: *const LOGFONTW,
+            _tm: *const TEXTMETRICW,
+            font_type: u32,
+            lparam: LPARAM,
+        ) -> i32 {
+            if font_type & TRUETYPE_FONTTYPE == 0 || lf.is_null() {
+                return 1;
+            }
+            let set = unsafe { &mut *(lparam.0 as *mut HashSet<String>) };
+            let name = unsafe { from_wide_buf(&(*lf).lfFaceName) };
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('@') {
+                set.insert(trimmed.to_string());
+            }
+            1
+        }
+
+        let mut discovered: HashSet<String> = HashSet::new();
+        unsafe {
+            let dc = GetDC(None);
+            if !dc.0.is_null() {
+                let lf = LOGFONTW {
+                    lfCharSet: DEFAULT_CHARSET,
+                    ..Default::default()
+                };
+                let _ = EnumFontFamiliesExW(
+                    dc,
+                    &lf,
+                    Some(enum_cb),
+                    LPARAM(&mut discovered as *mut HashSet<String> as isize),
+                    0,
+                );
+                let _ = ReleaseDC(None, dc);
+            }
+        }
+
+        const RECOMMENDED: &[&str] = &[
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "Segoe UI",
+            "Segoe UI Variable Text",
+            "DengXian",
+            "Consolas",
+            "Cascadia Mono",
+            "SimHei",
+            "Yu Gothic UI",
+            "Meiryo UI",
+        ];
+
+        let mut list: Vec<String> = Vec::with_capacity(discovered.len().max(1));
+        let mut seen_lower: HashSet<String> = HashSet::new();
+        for &fav in RECOMMENDED {
+            if discovered.contains(fav) || fav == DEFAULT_FONT_FAMILY {
+                let key = fav.to_ascii_lowercase();
+                if seen_lower.insert(key) {
+                    list.push(fav.to_string());
+                }
+            }
+        }
+        let mut rest: Vec<String> = discovered
+            .into_iter()
+            .filter(|name| seen_lower.insert(name.to_ascii_lowercase()))
+            .collect();
+        rest.sort_by_key(|a| a.to_ascii_lowercase());
+        list.extend(rest);
+        list
+    })
 }
 
 /// Disable DWM transition animations, non-client frame rendering, rounded-corner clipping, and
@@ -1134,16 +1310,17 @@ struct LayoutSpec {
 }
 
 impl LayoutSpec {
-    fn compute(scale: f32, taskbar_h: i32) -> Self {
+    fn compute(scale: f32, taskbar_h: i32, font_size: u8) -> Self {
         let s = |v: f32| (v * scale).round() as i32;
+        let fs = font_size.clamp(10, 15) as f32 / 12.0;
         let win_h = (taskbar_h - s(6.0)).clamp(s(26.0), s(44.0));
         Self {
             pad_x: s(8.0),
             item_gap: s(10.0),
             inner_gap: s(5.0),
-            net_arrow_w: s(9.0),
-            net_text_w: s(70.0),
-            pct_text_w: s(32.0),
+            net_arrow_w: s(10.0 * fs),
+            net_text_w: s(72.0 * fs),
+            pct_text_w: s(34.0 * fs),
             graph_w: s(28.0),
             bar_single_w: s(5.0),
             bar_net_w: s(12.0),
@@ -1206,9 +1383,10 @@ fn render_bar_canvas(
     hovered: bool,
     scale: f32,
     taskbar_h: i32,
+    font_size: u8,
     mut raster: Option<&mut TextRaster>,
 ) -> Canvas {
-    let spec = LayoutSpec::compute(scale, taskbar_h);
+    let spec = LayoutSpec::compute(scale, taskbar_h, font_size);
     let w = spec.total_width(style, metrics).max(16) as usize;
     let h = spec.win_h.max(20) as usize;
     let mut canvas = Canvas::new(w, h);
@@ -1251,8 +1429,8 @@ fn render_bar_canvas(
 
     let graphic_h = (h as f32 - 10.0 * scale).clamp(16.0 * scale, 26.0 * scale);
     let graphic_y = (h as f32 - graphic_h) * 0.5;
-    let line_h = ((graphic_h * 0.54).round() as i32)
-        .clamp((11.0 * scale).round() as i32, (h as i32 / 2).max(10));
+    let want_line_h = ((font_size.clamp(10, 15) as f32 + 4.0) * scale).round() as i32;
+    let line_h = want_line_h.clamp((12.0 * scale).round() as i32, (h as i32 / 2).max(10));
     let top_y = ((h as i32 - line_h * 2) / 2).max(0);
     let bot_y = top_y + line_h;
 
@@ -1855,7 +2033,7 @@ struct State {
     hovered: bool,
     hover_since: Option<Instant>,
     tip_shown: bool,
-    tip_key: Option<(u64, bool, u32, RECT)>,
+    tip_key: Option<(u64, u64, bool, u32, RECT)>,
     menu_open: bool,
 
     dragging: bool,
@@ -1916,6 +2094,7 @@ impl State {
         }
         let key = (
             self.sample.seq,
+            FONT_GEN.load(Ordering::Relaxed),
             self.light_theme,
             (self.scale * 100.0).round() as u32,
             self.last_rect,
@@ -2003,7 +2182,8 @@ impl State {
 
         let scale = unsafe { dpi_scale() };
         self.scale = scale;
-        unsafe { self.raster.set_scale(scale) };
+        let font_spec = current_font_spec();
+        unsafe { self.raster.set_style(scale, &font_spec) };
 
         let tb_h = (geom.bar_rect.bottom - geom.bar_rect.top).max(32);
         let tb_w = geom.bar_rect.right - geom.bar_rect.left;
@@ -2039,6 +2219,7 @@ impl State {
             self.hovered || self.dragging,
             scale,
             eff_h,
+            font_spec.size,
             Some(&mut self.raster),
         );
 
@@ -2410,6 +2591,24 @@ unsafe extern "system" fn wnd_proc(
                 }
                 true
             }
+            WM_LBUTTONDBLCLK => {
+                if state.dragging {
+                    state.dragging = false;
+                    state.drag_moved = false;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                state.hide_tip();
+                if click_action() == TaskbarClickAction::DoubleClick {
+                    if tray::main_window_shown() {
+                        tray::hide_main_window();
+                    } else {
+                        state.open(None);
+                    }
+                }
+                true
+            }
             WM_LBUTTONUP => {
                 if state.dragging {
                     let moved = state.drag_moved;
@@ -2422,10 +2621,12 @@ unsafe extern "system" fn wnd_proc(
                         // Persist clamped offset to disk.
                         let off = OFFSET_X.load(Ordering::Relaxed);
                         state.mutate_settings(hwnd, |s| s.taskbar_offset_x = off);
-                    } else if tray::main_window_shown() {
-                        tray::hide_main_window();
-                    } else {
-                        state.open(None);
+                    } else if click_action() == TaskbarClickAction::SingleClick {
+                        if tray::main_window_shown() {
+                            tray::hide_main_window();
+                        } else {
+                            state.open(None);
+                        }
                     }
                 }
                 true
@@ -2479,15 +2680,15 @@ unsafe extern "system" fn wnd_proc(
 
 pub fn spawn(
     shared: Arc<Shared>,
-    style: TaskbarStyle,
-    metrics: MeterMetrics,
-    offset_x: i32,
+    settings: &Settings,
     commands: Sender<TrayCommand>,
     repaint: impl Fn() + Send + 'static,
 ) {
-    STYLE.store(style_to_u8(style), Ordering::Relaxed);
-    METRICS.store(metrics.to_bits(), Ordering::Relaxed);
-    OFFSET_X.store(offset_x, Ordering::Relaxed);
+    STYLE.store(style_to_u8(settings.taskbar), Ordering::Relaxed);
+    METRICS.store(settings.meter_metrics.to_bits(), Ordering::Relaxed);
+    OFFSET_X.store(settings.taskbar_offset_x, Ordering::Relaxed);
+    CLICK_ACTION.store(click_to_u8(settings.taskbar_click), Ordering::Relaxed);
+    store_font_spec(FontSpec::from_settings(settings));
 
     let _ = std::thread::Builder::new()
         .name("taskbar".into())
@@ -2495,6 +2696,7 @@ pub fn spawn(
             let class = wide("RustTaskManagerTaskbar");
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
             let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(wnd_proc),
                 hCursor: cursor,
                 lpszClassName: pcwstr(&class),
@@ -2553,8 +2755,9 @@ pub fn spawn(
             configure_layered_window(tip_hwnd);
 
             let scale = dpi_scale();
+            let init_font = current_font_spec();
             let (Some(raster), Some(bar_surface), Some(tip_surface)) = (
-                TextRaster::new(scale),
+                TextRaster::new(scale, init_font),
                 LayeredSurface::new(),
                 LayeredSurface::new(),
             ) else {
@@ -2633,10 +2836,12 @@ pub fn notify_update() {
     }
 }
 
-pub fn set_config(style: TaskbarStyle, metrics: MeterMetrics, offset_x: i32) {
-    STYLE.store(style_to_u8(style), Ordering::Relaxed);
-    METRICS.store(metrics.to_bits(), Ordering::Relaxed);
-    OFFSET_X.store(offset_x, Ordering::Relaxed);
+pub fn set_config(settings: &Settings) {
+    STYLE.store(style_to_u8(settings.taskbar), Ordering::Relaxed);
+    METRICS.store(settings.meter_metrics.to_bits(), Ordering::Relaxed);
+    OFFSET_X.store(settings.taskbar_offset_x, Ordering::Relaxed);
+    CLICK_ACTION.store(click_to_u8(settings.taskbar_click), Ordering::Relaxed);
+    store_font_spec(FontSpec::from_settings(settings));
     post(WM_REFRESH);
 }
 
@@ -2677,6 +2882,7 @@ thread_local! {
 pub fn render_preview_rgba(
     style: TaskbarStyle,
     metrics: MeterMetrics,
+    font: &FontSpec,
     snap: &Snapshot,
     light: bool,
     hovered: bool,
@@ -2690,10 +2896,10 @@ pub fn render_preview_rgba(
     let canvas = PREVIEW_RASTER.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
-            *slot = unsafe { TextRaster::new(scale) };
+            *slot = unsafe { TextRaster::new(scale, font.clone()) };
         }
         if let Some(raster) = slot.as_mut() {
-            unsafe { raster.set_scale(scale) };
+            unsafe { raster.set_style(scale, font) };
         }
         render_bar_canvas(
             style,
@@ -2705,6 +2911,7 @@ pub fn render_preview_rgba(
             hovered,
             scale,
             taskbar_h,
+            font.size,
             slot.as_mut(),
         )
     });
@@ -2805,6 +3012,7 @@ mod tests {
             false,
             1.0,
             48,
+            DEFAULT_TASKBAR_FONT_SIZE,
             None,
         );
         let c_graph_one = render_bar_canvas(
@@ -2817,6 +3025,7 @@ mod tests {
             false,
             1.0,
             48,
+            DEFAULT_TASKBAR_FONT_SIZE,
             None,
         );
         let c_bars_all = render_bar_canvas(
@@ -2829,6 +3038,7 @@ mod tests {
             true,
             1.0,
             48,
+            DEFAULT_TASKBAR_FONT_SIZE,
             None,
         );
 
@@ -2854,12 +3064,23 @@ mod tests {
     fn preview_rgba_matches_live_taskbar_renderer() {
         let snap = Snapshot::default();
         let all = MeterMetrics::default();
-        let (w, h, rgba) = render_preview_rgba(TaskbarStyle::Graph, all, &snap, false, false, 1.0);
+        let font = FontSpec::default();
+        let (w, h, rgba) =
+            render_preview_rgba(TaskbarStyle::Graph, all, &font, &snap, false, false, 1.0);
         assert!(w > 100 && h >= 26);
         assert_eq!(rgba.len(), w * h * 4);
         // Outer corner remains transparent; interior has rendered content.
         assert_eq!(rgba[3], 0);
         assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 200));
+
+        // Light theme renders crisp dark ink via black-on-white ClearType path too.
+        let (wl, hl, rgba_l) =
+            render_preview_rgba(TaskbarStyle::Bars, all, &font, &snap, true, false, 1.0);
+        assert!(wl > 60 && hl >= 26);
+        assert!(rgba_l.as_chunks::<4>().0.iter().any(|p| p[3] > 200));
+
+        // Default font Microsoft YaHei UI is included in enumerated fonts.
+        assert!(available_fonts().iter().any(|f| f == DEFAULT_FONT_FAMILY));
 
         // BGRA -> RGBA channel swap preserves premultiplied alpha.
         assert_eq!(bgra_to_rgba(&[10, 20, 30, 200]), vec![30, 20, 10, 200]);
