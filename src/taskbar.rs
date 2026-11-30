@@ -2008,12 +2008,8 @@ impl State {
         STYLE.store(style_to_u8(updated.taskbar), Ordering::Relaxed);
         METRICS.store(updated.meter_metrics.to_bits(), Ordering::Relaxed);
         OFFSET_X.store(updated.taskbar_offset_x, Ordering::Relaxed);
-        self.shared.set_tray_active(
-            (updated.tray != crate::settings::TrayStyle::Off
-                || updated.taskbar != TaskbarStyle::Off)
-                && updated.meter_metrics.any(),
-        );
-        tray::set_metrics(updated.meter_metrics);
+        self.shared
+            .set_tray_active(updated.taskbar != TaskbarStyle::Off && updated.meter_metrics.any());
         let _ = self.commands.send(TrayCommand::SettingsUpdated);
         (self.repaint)();
         self.sync_and_paint(hwnd, true);

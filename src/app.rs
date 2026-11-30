@@ -4,7 +4,7 @@
 use crate::collector::{self, Shared};
 use crate::i18n::{tr, trf};
 use crate::model::{ProcKind, Snapshot};
-use crate::settings::{Settings, Tab, TaskbarStyle, TrayStyle, UpdateSpeed};
+use crate::settings::{Settings, Tab, TaskbarStyle, UpdateSpeed};
 use crate::sys::{self, process, services, shell, startup, users};
 use crate::taskbar;
 use crate::tray::{self, TrayCommand};
@@ -137,10 +137,7 @@ pub fn run(opts: Options) {
         .with_icon(icon);
     // A hidden start: the windowing library always shows the window after its first frame, so
     // it is created far off-screen and hidden (and moved back) on the second frame.
-    let has_meter =
-        (settings.tray != TrayStyle::Off || settings.taskbar != TaskbarStyle::Off)
-            && settings.meter_metrics.any();
-    let start_hidden = opts.start_hidden && has_meter;
+    let start_hidden = opts.start_hidden;
     if start_hidden {
         viewport = viewport.with_position([-32000.0, -32000.0]);
     }
@@ -218,28 +215,22 @@ impl App {
             settings.update_speed == UpdateSpeed::Paused,
             settings.monitor_gpu,
             move || {
-                // No frames while the window is hidden or minimized: the tray meter is all
-                // that needs the new sample then.
+                // No frames while the window is hidden or minimized: only the taskbar status bar
+                // needs the new sample then.
                 if tray::window_wants_frames() {
                     repaint.request_repaint();
                 }
-                tray::notify_update();
                 taskbar::notify_update();
             },
         );
         let (tray_tx, tray_rx) = channel();
         let meter_active =
-            (settings.tray != TrayStyle::Off || settings.taskbar != TaskbarStyle::Off)
-                && settings.meter_metrics.any();
+            settings.taskbar != TaskbarStyle::Off && settings.meter_metrics.any();
         shared.set_tray_active(meter_active);
         let repaint = ctx.clone();
-        tray::spawn(
-            shared.clone(),
-            settings.tray,
-            settings.meter_metrics,
-            tray_tx.clone(),
-            move || repaint.request_repaint(),
-        );
+        tray::spawn(shared.clone(), tray_tx.clone(), move || {
+            repaint.request_repaint()
+        });
         let repaint = ctx.clone();
         taskbar::spawn(
             shared.clone(),
@@ -350,12 +341,9 @@ impl App {
             self.settings.update_speed == UpdateSpeed::Paused,
         );
         self.shared.set_gpu_enabled(self.settings.monitor_gpu);
-        let meter_active = (self.settings.tray != TrayStyle::Off
-            || self.settings.taskbar != TaskbarStyle::Off)
-            && self.settings.meter_metrics.any();
+        let meter_active =
+            self.settings.taskbar != TaskbarStyle::Off && self.settings.meter_metrics.any();
         self.shared.set_tray_active(meter_active);
-        tray::set_style(self.settings.tray);
-        tray::set_metrics(self.settings.meter_metrics);
         taskbar::set_config(
             self.settings.taskbar,
             self.settings.meter_metrics,
@@ -1166,8 +1154,7 @@ impl eframe::App for App {
                     self.settings.taskbar = disk.taskbar;
                     self.settings.meter_metrics = disk.meter_metrics;
                     self.settings.taskbar_offset_x = disk.taskbar_offset_x;
-                    let meter_active = (self.settings.tray != TrayStyle::Off
-                        || self.settings.taskbar != TaskbarStyle::Off)
+                    let meter_active = self.settings.taskbar != TaskbarStyle::Off
                         && self.settings.meter_metrics.any();
                     self.shared.set_tray_active(meter_active);
                 }

@@ -98,28 +98,6 @@ impl ThemePref {
     }
 }
 
-/// What is shown in the notification area.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum TrayStyle {
-    Off,
-    /// One icon with a bar each for CPU, memory, GPU and disk.
-    #[default]
-    Meter,
-    /// One small history graph per resource.
-    Graphs,
-}
-
-impl TrayStyle {
-    pub const ALL: [TrayStyle; 3] = [TrayStyle::Meter, TrayStyle::Graphs, TrayStyle::Off];
-    pub fn label(self) -> &'static str {
-        match self {
-            TrayStyle::Off => "Off",
-            TrayStyle::Meter => "One icon",
-            TrayStyle::Graphs => "One icon per resource",
-        }
-    }
-}
-
 /// What is shown directly on the Windows taskbar.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TaskbarStyle {
@@ -220,11 +198,9 @@ pub struct Settings {
     pub monitor_gpu: bool,
     /// Names of the visible columns on the Details tab (empty = defaults).
     pub details_columns: Vec<String>,
-    /// Live meter in the notification area.
-    pub tray: TrayStyle,
     /// Embedded live status bar on the Windows taskbar.
     pub taskbar: TaskbarStyle,
-    /// Which metrics are displayed in the taskbar status bar and tray meter.
+    /// Which metrics are displayed in the taskbar status bar.
     pub meter_metrics: MeterMetrics,
     /// User horizontal drag offset (in physical pixels) relative to default taskbar dock position.
     pub taskbar_offset_x: i32,
@@ -252,7 +228,6 @@ impl Default for Settings {
             confirm_end_process: true,
             monitor_gpu: true,
             details_columns: Vec::new(),
-            tray: TrayStyle::Meter,
             taskbar: TaskbarStyle::Graph,
             meter_metrics: MeterMetrics::default(),
             taskbar_offset_x: 0,

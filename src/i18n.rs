@@ -295,12 +295,11 @@ mod tests {
         }
         // Text that reaches `tr` through a value rather than a literal.
         use crate::model::{Priority, ProcStatus, ServiceState, StartupSource};
-        use crate::settings::{Tab, TaskbarStyle, ThemePref, TrayStyle, UpdateSpeed};
+        use crate::settings::{Tab, TaskbarStyle, ThemePref, UpdateSpeed};
         let mut indirect: Vec<&str> = vec![Language::System.label(), Tab::Settings.title()];
         indirect.extend(Tab::PAGES.iter().map(|t| t.title()));
         indirect.extend(UpdateSpeed::ALL.iter().map(|s| s.label()));
         indirect.extend(ThemePref::ALL.iter().map(|s| s.label()));
-        indirect.extend(TrayStyle::ALL.iter().map(|s| s.label()));
         indirect.extend(TaskbarStyle::ALL.iter().map(|s| s.label()));
         indirect.extend(Priority::ALL.iter().map(|s| s.label()));
         indirect.extend(

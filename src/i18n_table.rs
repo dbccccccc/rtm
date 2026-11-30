@@ -451,7 +451,7 @@ pub static TABLE: &[(&str, &str, &str)] = &[
     ("Animated graphs or level bars right on the taskbar. Drag horizontally to reposition, right-click for options.", "在任务栏上直接显示动态波形或柱状条。按住水平拖动可调整位置，右键可快速设置。", "タスク バー上にアニメーション付きのグラフまたはレベル バーを直接表示します。左右にドラッグして位置を調整し、右クリックで設定できます。"),
     ("Taskbar style", "任务栏样式", "タスク バーのスタイル"),
     ("Displayed metrics", "显示内容", "表示する項目"),
-    ("Choose which resources appear on the taskbar status bar and tray meter.", "选择在任务栏状态栏和托盘仪表中显示的资源项。", "タスク バーの状態表示とトレイ メーターに表示するリソースを選択します。"),
+    ("Choose which resources appear on the taskbar status bar.", "选择在任务栏状态栏中显示的资源项。", "タスク バーの状態表示に表示するリソースを選択します。"),
     ("Taskbar position", "任务栏位置", "タスク バーの位置"),
     ("Reset", "重置", "リセット"),
     ("Reset taskbar position", "重置任务栏位置", "タスク バーの位置をリセット"),

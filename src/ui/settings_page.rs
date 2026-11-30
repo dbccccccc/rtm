@@ -8,7 +8,7 @@ use super::theme::Palette;
 use super::widgets::{chevron, help_mark, primary_button, step_mark, strong, switch};
 use super::{Action, Env};
 use crate::i18n::{Language, tr, trf};
-use crate::settings::{Tab, TaskbarStyle, ThemePref, TrayStyle, UpdateSpeed};
+use crate::settings::{Tab, TaskbarStyle, ThemePref, UpdateSpeed};
 use eframe::egui::{self, Align, Color32, Layout, Response, RichText, Sense, Stroke, Ui, vec2};
 use std::time::{Duration, Instant};
 
@@ -48,8 +48,6 @@ pub struct State {
     advanced_open: bool,
     timings_open: bool,
     explain_open: bool,
-    /// Meter style to return to when the meter is switched back on.
-    last_tray: Option<TrayStyle>,
     /// Taskbar style to return to when the taskbar status bar is switched back on.
     last_taskbar: Option<TaskbarStyle>,
 }
@@ -427,7 +425,6 @@ impl State {
 
             heading(ui, &pal, tr("Taskbar meter"));
             let mut taskbar_on = env.settings.taskbar != TaskbarStyle::Off;
-            let mut meter_on = env.settings.tray != TrayStyle::Off;
             card(ui, &pal, |rows| {
                 if rows.toggle(
                     tr("Show live status on the taskbar"),
@@ -464,10 +461,9 @@ impl State {
                     changed = true;
                 }
 
-                rows.enabled = taskbar_on || meter_on;
                 rows.row(
                     tr("Displayed metrics"),
-                    Some(tr("Choose which resources appear on the taskbar status bar and tray meter.")),
+                    Some(tr("Choose which resources appear on the taskbar status bar.")),
                     false,
                     |ui| {
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -481,28 +477,6 @@ impl State {
                         });
                     },
                 );
-
-                rows.enabled = true;
-                if rows.toggle(
-                    tr("Show the meter by the clock"),
-                    Some(tr("CPU, memory, GPU and disk at the end of the taskbar. Hidden? Open the ^ menu there and drag the meter onto the taskbar.")),
-                    &mut meter_on,
-                ) {
-                    if meter_on {
-                        env.settings.tray = self.last_tray.unwrap_or(TrayStyle::Meter);
-                    } else {
-                        self.last_tray = Some(env.settings.tray);
-                        env.settings.tray = TrayStyle::Off;
-                    }
-                    changed = true;
-                }
-                rows.enabled = meter_on;
-                let mut style = if meter_on { env.settings.tray } else { self.last_tray.unwrap_or(TrayStyle::Meter) };
-                let styles: Vec<TrayStyle> = TrayStyle::ALL.into_iter().filter(|s| *s != TrayStyle::Off).collect();
-                if rows.choice("meter-style", tr("Meter style"), &mut style, &styles, |t| tr(t.label())) {
-                    env.settings.tray = style;
-                    changed = true;
-                }
             });
 
             heading(ui, &pal, tr("Behavior"));
@@ -512,13 +486,11 @@ impl State {
                     self.autostart = autostart;
                     env.actions.push(Action::SetAutostart(autostart));
                 }
-                rows.enabled = meter_on || taskbar_on;
                 changed |= rows.toggle(
                     tr("Keep running when the window is closed"),
                     Some(tr("The window reopens instantly from the meter. Ctrl+Q quits completely.")),
                     &mut env.settings.close_to_tray,
                 );
-                rows.enabled = true;
                 changed |= rows.toggle(tr("Always on top"), None, &mut env.settings.always_on_top);
                 changed |= rows.toggle(
                     tr("Confirm before ending a process"),
