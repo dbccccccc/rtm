@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+Added
+- Bottom-right status bar version indicator with one-click GitHub Release update check.
+- Built-in Windows WinHTTP self-updater (respects system proxy automatically, zero extra crate dependencies): streams the architecture-matching installer (`windows-x64-setup.exe` / `windows-arm64-setup.exe`) with live progress and cancellation, verifies SHA-256 against `SHA256SUMS.txt`, and launches the installer while cleanly closing the running instance.
+
 ## 0.5.1
 
 Added
