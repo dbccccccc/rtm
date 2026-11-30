@@ -15,10 +15,13 @@ use crate::ui::{
     Action, Env, details, history, icons::IconCache, processes, settings_page,
     startup as startup_page, users as users_page,
 };
+use crate::updater::{self, CheckOutcome, ReleaseInfo};
 use eframe::egui::{
     self, Align2, CornerRadius, FontId, Key, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -66,6 +69,28 @@ enum Dialog {
 /// Work a dialog button asks for, run once the dialog has been closed.
 type AfterDialog = Box<dyn FnOnce(&mut App)>;
 
+enum UpdateEvent {
+    Checked(Result<CheckOutcome, String>),
+    Progress { downloaded: u64, total: u64 },
+    Downloaded(Result<PathBuf, String>),
+}
+
+enum UpdatePhase {
+    Idle,
+    Checking,
+    Available(ReleaseInfo),
+    Downloading {
+        info: ReleaseInfo,
+        downloaded: u64,
+        total: u64,
+    },
+    Ready {
+        info: ReleaseInfo,
+        path: PathBuf,
+        error: Option<String>,
+    },
+}
+
 pub struct App {
     shared: Arc<Shared>,
     sampler_thread: Option<std::thread::JoinHandle<()>>,
@@ -79,6 +104,11 @@ pub struct App {
     dialog: Option<Dialog>,
     jobs_tx: Sender<Result<String, String>>,
     jobs_rx: Receiver<Result<String, String>>,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    update_phase: UpdatePhase,
+    update_cancel: Arc<AtomicBool>,
+    update_modal: bool,
     vitals: (u64, Vec<Vital>),
     frames: u64,
     frames_at: (Instant, u64, f32),
@@ -236,6 +266,7 @@ impl App {
             repaint.request_repaint()
         });
         let (jobs_tx, jobs_rx) = channel();
+        let (update_tx, update_rx) = channel();
         let loaded_font = (settings.font_family.clone(), settings.font_weight);
         Self {
             shared,
@@ -249,6 +280,11 @@ impl App {
             dialog: None,
             jobs_tx,
             jobs_rx,
+            update_tx,
+            update_rx,
+            update_phase: UpdatePhase::Idle,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_modal: false,
             vitals: (0, Vec::new()),
             frames: 0,
             frames_at: (Instant::now(), 0, 0.0),
@@ -317,6 +353,135 @@ impl App {
             let _ = tx.send(f());
             ctx.request_repaint();
         });
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if matches!(
+            self.update_phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_phase = UpdatePhase::Checking;
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateEvent::Checked(updater::check_latest()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update_download(&mut self, ctx: &egui::Context, info: ReleaseInfo) {
+        let total = info.asset_size;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = cancel.clone();
+        self.update_phase = UpdatePhase::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total,
+        };
+        self.update_modal = true;
+
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut last_sent = Instant::now() - Duration::from_secs(1);
+            let res = updater::download_installer(&info, cancel, |downloaded, total| {
+                if last_sent.elapsed() >= Duration::from_millis(80)
+                    || (total > 0 && downloaded >= total)
+                {
+                    last_sent = Instant::now();
+                    let _ = tx.send(UpdateEvent::Progress { downloaded, total });
+                    ctx.request_repaint();
+                }
+            });
+            let _ = tx.send(UpdateEvent::Downloaded(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn launch_update_installer(&mut self, ctx: &egui::Context, path: &Path) {
+        match shell::execute(&path.to_string_lossy(), "", Some("runas"), 0) {
+            Ok(()) => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                if let UpdatePhase::Ready { error, .. } = &mut self.update_phase {
+                    *error = Some(e.clone());
+                }
+                self.update_modal = true;
+                self.toast(trf("Could not start the installer: {0}", &[&e]), true);
+            }
+        }
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.update_rx.try_recv() {
+            match ev {
+                UpdateEvent::Checked(Ok(CheckOutcome::UpToDate { latest })) => {
+                    self.update_phase = UpdatePhase::Idle;
+                    self.toast(
+                        trf(
+                            "Already on the latest version ({0}).",
+                            &[&format!("v{latest}")],
+                        ),
+                        false,
+                    );
+                }
+                UpdateEvent::Checked(Ok(CheckOutcome::Available(info))) => {
+                    // Found a newer release on GitHub: start downloading immediately.
+                    self.start_update_download(ctx, info);
+                }
+                UpdateEvent::Checked(Err(e)) => {
+                    self.update_phase = UpdatePhase::Idle;
+                    self.toast(trf("Could not check for updates: {0}", &[&e]), true);
+                }
+                UpdateEvent::Progress { downloaded, total } => {
+                    if let UpdatePhase::Downloading {
+                        downloaded: d,
+                        total: t,
+                        ..
+                    } = &mut self.update_phase
+                    {
+                        *d = downloaded;
+                        if total > 0 {
+                            *t = total;
+                        }
+                    }
+                }
+                UpdateEvent::Downloaded(Ok(path)) => {
+                    let info = match std::mem::replace(&mut self.update_phase, UpdatePhase::Idle) {
+                        UpdatePhase::Downloading { info, .. }
+                        | UpdatePhase::Available(info)
+                        | UpdatePhase::Ready { info, .. } => info,
+                        _ => continue,
+                    };
+                    self.update_phase = UpdatePhase::Ready {
+                        info,
+                        path: path.clone(),
+                        error: None,
+                    };
+                    self.launch_update_installer(ctx, &path);
+                }
+                UpdateEvent::Downloaded(Err(e)) => {
+                    let prev_info =
+                        match std::mem::replace(&mut self.update_phase, UpdatePhase::Idle) {
+                            UpdatePhase::Downloading { info, .. } => Some(info),
+                            _ => None,
+                        };
+                    if let Some(info) = prev_info {
+                        self.update_phase = UpdatePhase::Available(info);
+                    }
+                    self.update_modal = false;
+                    if e == "cancelled" {
+                        self.toast(tr("Update download cancelled."), false);
+                    } else {
+                        self.toast(trf("Could not download the update: {0}", &[&e]), true);
+                    }
+                }
+            }
+        }
     }
 
     fn apply_settings(&mut self, ctx: &egui::Context) {
@@ -803,6 +968,8 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                self.update_badge(ui, pal);
                 if self.elevated {
                     ui.label(dim(tr("Administrator").to_string()));
                 } else if ui
@@ -814,6 +981,214 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Compact version & GitHub update indicator pinned at the bottom-right corner.
+    fn update_badge(&mut self, ui: &mut Ui, pal: &Palette) {
+        let ctx = ui.ctx().clone();
+        let (label, color, dot, tip) = match &self.update_phase {
+            UpdatePhase::Idle => (
+                format!("v{}", env!("CARGO_PKG_VERSION")),
+                pal.text_dim,
+                false,
+                tr("Check GitHub for updates").to_string(),
+            ),
+            UpdatePhase::Checking => (
+                tr("Checking for updates\u{2026}").to_string(),
+                pal.accent,
+                false,
+                tr("Check GitHub for updates").to_string(),
+            ),
+            UpdatePhase::Available(info) => (
+                trf("Update v{0}", &[&info.version]),
+                pal.accent,
+                true,
+                tr("New version available on GitHub. Click to download and install.").to_string(),
+            ),
+            UpdatePhase::Downloading {
+                downloaded, total, ..
+            } => {
+                let text = if *total > 0 {
+                    let pct = ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0);
+                    trf("Downloading {0}%", &[&format!("{pct:.0}")])
+                } else {
+                    tr("Downloading\u{2026}").to_string()
+                };
+                (
+                    text,
+                    pal.accent,
+                    true,
+                    tr("New version available on GitHub. Click to download and install.")
+                        .to_string(),
+                )
+            }
+            UpdatePhase::Ready { info, .. } => (
+                trf("Install v{0}", &[&info.version]),
+                pal.accent,
+                true,
+                trf(
+                    "Download complete. Ready to install {0}.",
+                    &[&format!("v{}", info.version)],
+                ),
+            ),
+        };
+
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label, FontId::proportional(12.0), color);
+        let pad_x = 6.0;
+        let dot_w = if dot { 10.0 } else { 0.0 };
+        let w = (pad_x * 2.0 + dot_w + galley.size().x).ceil();
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(rect, CornerRadius::same(4), pal.hover);
+            }
+            let mut tx = rect.left() + pad_x;
+            if dot {
+                p.circle_filled(pos2(tx + 3.0, rect.center().y), 3.0, pal.accent);
+                tx += dot_w;
+            }
+            p.galley(
+                pos2(tx, rect.center().y - galley.size().y * 0.5),
+                galley,
+                color,
+            );
+        }
+        if resp.on_hover_text(tip).clicked() {
+            match &self.update_phase {
+                UpdatePhase::Idle => self.start_update_check(&ctx),
+                UpdatePhase::Checking => {}
+                UpdatePhase::Available(info) => {
+                    let info = info.clone();
+                    self.start_update_download(&ctx, info);
+                }
+                UpdatePhase::Downloading { .. } => {
+                    self.update_modal = true;
+                }
+                UpdatePhase::Ready { path, .. } => {
+                    let path = path.clone();
+                    self.launch_update_installer(&ctx, &path);
+                }
+            }
+        }
+    }
+
+    fn show_update_modal(&mut self, ctx: &egui::Context, pal: &Palette) {
+        if !self.update_modal {
+            return;
+        }
+        let mut close_modal = false;
+        let mut cancel_download = false;
+        let mut retry_install: Option<PathBuf> = None;
+        let mut open_url: Option<String> = None;
+
+        let modal = egui::Modal::new(egui::Id::unique("rtm-update-modal")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(strong(tr("Updating Rust Task Manager"), 17.0));
+            ui.add_space(4.0);
+            match &self.update_phase {
+                UpdatePhase::Downloading {
+                    info,
+                    downloaded,
+                    total,
+                } => {
+                    ui.label(
+                        RichText::new(format!(
+                            "v{} \u{2192} {}",
+                            env!("CARGO_PKG_VERSION"),
+                            info.tag
+                        ))
+                        .color(pal.accent)
+                        .size(13.5),
+                    );
+                    ui.add_space(4.0);
+                    let prog_text = if *total > 0 {
+                        trf(
+                            "Downloading {0} ({1} / {2})\u{2026}",
+                            &[
+                                &info.asset_name,
+                                &widgets::fmt_bytes(*downloaded),
+                                &widgets::fmt_bytes(*total),
+                            ],
+                        )
+                    } else {
+                        tr("Downloading\u{2026}").to_string()
+                    };
+                    ui.label(prog_text);
+                    ui.add_space(4.0);
+                    let frac = if *total > 0 {
+                        (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.add(egui::ProgressBar::new(frac).show_percentage());
+                    if !info.notes.is_empty() {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(140.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&info.notes).size(12.0).color(pal.text_dim),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("Hide")).clicked() {
+                            close_modal = true;
+                        }
+                        if ui.button(tr("Cancel")).clicked() {
+                            cancel_download = true;
+                        }
+                        if ui.button(tr("Open on GitHub")).clicked() {
+                            open_url = Some(info.html_url.clone());
+                        }
+                    });
+                }
+                UpdatePhase::Ready { info, path, error } => {
+                    ui.label(trf(
+                        "Download complete. Ready to install {0}.",
+                        &[&info.tag],
+                    ));
+                    if let Some(e) = error {
+                        ui.add_space(4.0);
+                        ui.colored_label(pal.critical, e.as_str());
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if widgets::primary_button(ui, pal, tr("Install now")).clicked() {
+                            retry_install = Some(path.clone());
+                        }
+                        if ui.button(tr("Open on GitHub")).clicked() {
+                            open_url = Some(info.html_url.clone());
+                        }
+                        if ui.button(tr("Close")).clicked() {
+                            close_modal = true;
+                        }
+                    });
+                }
+                _ => {
+                    close_modal = true;
+                }
+            }
+        });
+        if modal.should_close() || close_modal {
+            self.update_modal = false;
+        }
+        if cancel_download {
+            self.update_cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(url) = open_url {
+            let _ = shell::open_url(&url);
+        }
+        if let Some(path) = retry_install {
+            self.launch_update_installer(ctx, &path);
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context, pal: &Palette, snap: &Snapshot) {
@@ -1113,6 +1488,7 @@ impl eframe::App for App {
             std::sync::atomic::Ordering::Relaxed,
         );
         self.icons.poll(&ctx);
+        self.poll_updates(&ctx);
         while let Ok(result) = self.jobs_rx.try_recv() {
             match result {
                 Ok(msg) => self.toast(msg, false),
@@ -1439,6 +1815,7 @@ impl eframe::App for App {
             self.details.columns_window(&ctx, &mut env);
         }
         self.dialogs(&ctx, &pal, &snap);
+        self.show_update_modal(&ctx, &pal);
         self.show_toasts(&ctx, &pal);
         self.perform(&ctx, &snap, actions);
     }

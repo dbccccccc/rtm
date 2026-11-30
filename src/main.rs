@@ -18,6 +18,7 @@ mod sys;
 mod taskbar;
 mod tray;
 mod ui;
+mod updater;
 
 use crate::i18n::trf;
 
