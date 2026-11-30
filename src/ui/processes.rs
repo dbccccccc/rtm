@@ -280,8 +280,21 @@ impl State {
         self.dirty = false;
     }
 
+    fn ensure_built(&mut self, env: &Env) {
+        if self.dirty
+            || self.built_seq != env.snap.seq
+            || self.last_search != env.search
+            || self.last_group_by != env.settings.group_by_type
+        {
+            self.last_search = env.search.to_string();
+            self.last_group_by = env.settings.group_by_type;
+            self.rebuild(env);
+        }
+    }
+
     /// Processes covered by the current selection (for the End task / Efficiency mode buttons).
-    pub fn selected_pids(&self, env: &Env) -> Vec<(u32, String)> {
+    pub fn selected_pids(&mut self, env: &Env) -> Vec<(u32, String)> {
+        self.ensure_built(env);
         match &self.selected {
             Some(Sel::Group(key)) => self
                 .groups
@@ -338,6 +351,7 @@ impl State {
     }
 
     pub fn toolbar(&mut self, ui: &mut Ui, env: &mut Env) {
+        self.ensure_built(env);
         let pids = self.selected_pids(env);
         let has_sel = !pids.is_empty();
         // Right-to-left layout: the last command comes first.
@@ -401,7 +415,7 @@ impl State {
         }
     }
 
-    pub fn end_selected(&self, env: &mut Env) {
+    pub fn end_selected(&mut self, env: &mut Env) {
         let pids = self.selected_pids(env);
         if !pids.is_empty() {
             env.actions.push(Action::EndProcesses {
@@ -413,15 +427,7 @@ impl State {
     }
 
     pub fn show(&mut self, ui: &mut Ui, env: &mut Env) {
-        if self.dirty
-            || self.built_seq != env.snap.seq
-            || self.last_search != env.search
-            || self.last_group_by != env.settings.group_by_type
-        {
-            self.last_search = env.search.to_string();
-            self.last_group_by = env.settings.group_by_type;
-            self.rebuild(env);
-        }
+        self.ensure_built(env);
 
         if self.rows.is_empty() && !env.search.is_empty() {
             super::nothing_matches(ui, env);
@@ -819,5 +825,124 @@ pub fn proc_card(ui: &mut Ui, p: &Proc, pal: &super::theme::Palette) {
             .color(pal.text_dim)
             .size(12.5),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Snapshot;
+    use crate::settings::Settings;
+    use crate::ui::icons::IconCache;
+    use crate::ui::theme::Palette;
+
+    fn make_proc(pid: u32, name: &str) -> Proc {
+        Proc {
+            pid,
+            name: Arc::from(name),
+            kind: ProcKind::Background,
+            ..Default::default()
+        }
+    }
+
+    fn make_env<'a>(
+        snap: &'a Snapshot,
+        icons: &'a mut IconCache,
+        settings: &'a mut Settings,
+        actions: &'a mut Vec<Action>,
+    ) -> Env<'a> {
+        Env {
+            snap,
+            pal: Palette::dark(),
+            icons,
+            settings,
+            actions,
+            search: "",
+            elevated: false,
+        }
+    }
+
+    #[test]
+    fn selected_pids_rebuilds_when_snapshot_shrinks() {
+        let ctx = egui::Context::default();
+        let mut icons = IconCache::new(&ctx);
+        let mut settings = Settings::default();
+        let mut actions = Vec::new();
+        let mut state = State::default();
+
+        let snap1 = Snapshot {
+            seq: 1,
+            procs: vec![
+                make_proc(10, "alpha.exe"),
+                make_proc(20, "beta.exe"),
+                make_proc(30, "gamma.exe"),
+            ],
+            ..Default::default()
+        };
+        {
+            let env1 = make_env(&snap1, &mut icons, &mut settings, &mut actions);
+            state.rebuild(&env1);
+        }
+        state.selected = Some(Sel::Group("b|gamma.exe".into()));
+
+        // Process count shrank so cached index 2 is now out of bounds (len == 2).
+        let snap2 = Snapshot {
+            seq: 2,
+            procs: vec![make_proc(10, "alpha.exe"), make_proc(30, "gamma.exe")],
+            ..Default::default()
+        };
+        {
+            let env2 = make_env(&snap2, &mut icons, &mut settings, &mut actions);
+            assert_eq!(state.selected_pids(&env2), vec![(30, "gamma.exe".into())]);
+        }
+
+        // Selected group exited completely in the next snapshot.
+        let snap3 = Snapshot {
+            seq: 3,
+            procs: vec![make_proc(10, "alpha.exe")],
+            ..Default::default()
+        };
+        {
+            let env3 = make_env(&snap3, &mut icons, &mut settings, &mut actions);
+            assert!(state.selected_pids(&env3).is_empty());
+        }
+    }
+
+    #[test]
+    fn end_selected_tracks_reordered_snapshot() {
+        let ctx = egui::Context::default();
+        let mut icons = IconCache::new(&ctx);
+        let mut settings = Settings::default();
+        let mut actions = Vec::new();
+        let mut state = State::default();
+
+        let snap1 = Snapshot {
+            seq: 1,
+            procs: vec![make_proc(10, "alpha.exe"), make_proc(20, "beta.exe")],
+            ..Default::default()
+        };
+        {
+            let env1 = make_env(&snap1, &mut icons, &mut settings, &mut actions);
+            state.rebuild(&env1);
+        }
+        state.selected = Some(Sel::Group("b|alpha.exe".into()));
+
+        // New snapshot swaps process order before show() runs.
+        let snap2 = Snapshot {
+            seq: 2,
+            procs: vec![make_proc(20, "beta.exe"), make_proc(10, "alpha.exe")],
+            ..Default::default()
+        };
+        {
+            let mut env2 = make_env(&snap2, &mut icons, &mut settings, &mut actions);
+            state.end_selected(&mut env2);
+        }
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            Action::EndProcesses { pids, .. } => {
+                assert_eq!(pids, &vec![(10, "alpha.exe".into())]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }
