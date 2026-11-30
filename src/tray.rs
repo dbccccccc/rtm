@@ -1,18 +1,18 @@
-//! Live meter in the notification area (the "tray" at the end of the taskbar).
+//! Notification-area ("tray") brand icon and background window lifecycle.
 //!
-//! One icon with a bar each for CPU, memory, GPU and disk - or one small history graph per
-//! resource. The icon is redrawn from the sampler's latest snapshot, so it costs nothing extra to
-//! measure; it lives on its own thread with a hidden window, independent of the main window, which
-//! is why the meter keeps working while the main window is closed.
+//! Shows a single crisp brand icon (from `assets/icon64.rgba`) by the clock for quick reopen,
+//! background operation and context-menu control of the taskbar status bar. Live resource meters
+//! and animations live in [`crate::taskbar`].
 
 use crate::collector::Shared;
 use crate::i18n::tr;
-use crate::settings::{Tab, TrayStyle};
+use crate::settings::{Settings, Tab, TaskbarStyle};
 use crate::sys::shell;
 use crate::sys::util::{pcwstr, wide};
+use crate::taskbar;
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -26,7 +26,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
-    HICON, ICONINFO, IsIconic, IsWindowVisible, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
+    HICON, ICONINFO, IsIconic, IsWindowVisible, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
     SM_CXSMICON, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetMenuDefaultItem, SetWindowPos, ShowWindow,
@@ -36,7 +36,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 const WM_TRAY: u32 = WM_APP + 1;
-const WM_REFRESH: u32 = WM_APP + 2;
 const WM_BALLOON: u32 = WM_APP + 3;
 const WM_SHUTDOWN: u32 = WM_APP + 4;
 
@@ -44,141 +43,83 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_CONTEXTMENU: u32 = 0x007B;
 
+const ICON_ID: u32 = 1;
+
 const CMD_OPEN: usize = 1;
 const CMD_PERFORMANCE: usize = 2;
 const CMD_RUN: usize = 3;
 const CMD_AUTOSTART: usize = 4;
 const CMD_EXIT: usize = 5;
+const CMD_TOGGLE_TASKBAR: usize = 6;
+const CMD_METRIC_NET: usize = 20;
+const CMD_METRIC_CPU: usize = 21;
+const CMD_METRIC_GPU: usize = 22;
+const CMD_METRIC_MEM: usize = 23;
+const CMD_METRIC_DISK: usize = 24;
 
-/// What the tray asks the main window to do.
+const BRAND_SRC_SIZE: usize = 64;
+const BRAND_RGBA: &[u8] = include_bytes!("../assets/icon64.rgba");
+
+/// What the tray or taskbar widget asks the main window to do.
 pub enum TrayCommand {
     Open(Option<Tab>),
     RunTask,
+    /// Settings were modified from a tray/taskbar context menu and saved to disk.
+    SettingsUpdated,
 }
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-static STYLE: AtomicU8 = AtomicU8::new(0);
 static BALLOON: Mutex<Option<(String, String)>> = Mutex::new(None);
 
-fn style_to_u8(s: TrayStyle) -> u8 {
-    match s {
-        TrayStyle::Off => 0,
-        TrayStyle::Meter => 1,
-        TrayStyle::Graphs => 2,
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
-// Icon drawing (plain pixel buffers, so it can be unit tested)
+// Brand icon scaling (64x64 RGBA -> size x size BGRA, unit-testable)
 // ---------------------------------------------------------------------------------------------
 
-const TILE: [u8; 3] = [0x1b, 0x1f, 0x24];
-const TRACK: [u8; 3] = [0x3a, 0x40, 0x49];
-pub const CPU_RGB: [u8; 3] = [0x33, 0x8c, 0xed];
-pub const MEM_RGB: [u8; 3] = [0xe7, 0x66, 0x24];
-pub const GPU_RGB: [u8; 3] = [0xe2, 0x4d, 0x8b];
-pub const DISK_RGB: [u8; 3] = [0x00, 0xa8, 0x88];
-
-/// A dark rounded tile; pixels are BGRA with alpha 0 or 255 only.
-fn tile(size: usize) -> Vec<u8> {
-    let mut px = vec![0u8; size * size * 4];
-    let r = (size as f32 / 5.0).max(2.0);
-    for y in 0..size {
-        for x in 0..size {
-            // distance to the nearest corner circle centre, if inside a corner square
-            let cx = if (x as f32) < r {
-                r
-            } else if (x as f32) > size as f32 - 1.0 - r {
-                size as f32 - 1.0 - r
-            } else {
-                x as f32
-            };
-            let cy = if (y as f32) < r {
-                r
-            } else if (y as f32) > size as f32 - 1.0 - r {
-                size as f32 - 1.0 - r
-            } else {
-                y as f32
-            };
-            let (dx, dy) = (x as f32 - cx, y as f32 - cy);
-            if dx * dx + dy * dy <= r * r + 0.5 {
-                put(&mut px, size, x, y, TILE);
+/// Downscale the embedded 64x64 RGBA brand icon to `size x size` BGRA using area averaging.
+pub fn brand_icon_bgra(size: usize) -> Vec<u8> {
+    let size = size.max(1);
+    let mut out = vec![0u8; size * size * 4];
+    let src = BRAND_RGBA;
+    let src_s = BRAND_SRC_SIZE;
+    for dy in 0..size {
+        let sy0 = dy * src_s / size;
+        let sy1 = ((dy + 1) * src_s).div_ceil(size).min(src_s).max(sy0 + 1);
+        for dx in 0..size {
+            let sx0 = dx * src_s / size;
+            let sx1 = ((dx + 1) * src_s).div_ceil(size).min(src_s).max(sx0 + 1);
+            let mut r_sum = 0u32;
+            let mut g_sum = 0u32;
+            let mut b_sum = 0u32;
+            let mut a_sum = 0u32;
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let i = (sy * src_s + sx) * 4;
+                    let a = src[i + 3] as u32;
+                    r_sum += src[i] as u32 * a;
+                    g_sum += src[i + 1] as u32 * a;
+                    b_sum += src[i + 2] as u32 * a;
+                    a_sum += a;
+                    count += 1;
+                }
+            }
+            let out_i = (dy * size + dx) * 4;
+            let avg_a = (a_sum + count / 2) / count;
+            if a_sum > 0 {
+                out[out_i] = ((b_sum + a_sum / 2) / a_sum).min(255) as u8;
+                out[out_i + 1] = ((g_sum + a_sum / 2) / a_sum).min(255) as u8;
+                out[out_i + 2] = ((r_sum + a_sum / 2) / a_sum).min(255) as u8;
+                out[out_i + 3] = avg_a.min(255) as u8;
             }
         }
     }
-    px
-}
-
-fn put(px: &mut [u8], size: usize, x: usize, y: usize, rgb: [u8; 3]) {
-    let i = (y * size + x) * 4;
-    px[i] = rgb[2];
-    px[i + 1] = rgb[1];
-    px[i + 2] = rgb[0];
-    px[i + 3] = 255;
-}
-
-/// One vertical bar per value (each 0..=1), left to right.
-pub fn render_meter(size: usize, values: &[(f32, [u8; 3])]) -> Vec<u8> {
-    let mut px = tile(size);
-    let n = values.len().max(1);
-    let pad = (size / 8).max(1);
-    let avail = size - 2 * pad;
-    let gap = (size / 16).max(1);
-    let bar_w = ((avail.saturating_sub((n - 1) * gap)) / n).max(1);
-    let used = n * bar_w + (n - 1) * gap;
-    let x0 = pad + avail.saturating_sub(used) / 2;
-    let (top, bottom) = (pad, size - pad);
-    let height = bottom - top;
-    for (i, (v, rgb)) in values.iter().enumerate() {
-        // Always at least one pixel, so a resource at 0 % is still visibly "there".
-        let filled = ((v.clamp(0.0, 1.0) * height as f32).round() as usize).clamp(1, height);
-        for x in x0 + i * (bar_w + gap)..(x0 + i * (bar_w + gap) + bar_w).min(size) {
-            for y in top..bottom {
-                put(
-                    &mut px,
-                    size,
-                    x,
-                    y,
-                    if y >= bottom - filled { *rgb } else { TRACK },
-                );
-            }
-        }
-    }
-    px
-}
-
-/// A small filled history graph (values 0..=100, newest last).
-pub fn render_graph(size: usize, hist: &[f32], rgb: [u8; 3]) -> Vec<u8> {
-    let mut px = tile(size);
-    let pad = (size / 8).max(1);
-    let (cols, rows) = (size - 2 * pad, size - 2 * pad);
-    let dim = [rgb[0] / 2 + 10, rgb[1] / 2 + 10, rgb[2] / 2 + 10];
-    for c in 0..cols {
-        // right-aligned: the last column is the newest sample
-        let Some(idx) = hist.len().checked_sub(cols - c) else {
-            continue;
-        };
-        let h =
-            ((hist[idx].clamp(0.0, 100.0) / 100.0 * rows as f32).round() as usize).clamp(1, rows);
-        for r in 0..h {
-            let y = size - pad - 1 - r;
-            put(
-                &mut px,
-                size,
-                pad + c,
-                y,
-                if r + 1 == h { rgb } else { dim },
-            );
-        }
-    }
-    px
+    out
 }
 
 unsafe fn make_icon(size: usize, bgra: &[u8]) -> Option<HICON> {
     unsafe {
         let s = size as i32;
         let color = CreateBitmap(s, s, 1, 32, Some(bgra.as_ptr() as *const c_void));
-        // 1 bpp mask, rows padded to 16 bits; all zero = "use the colour bitmap's alpha".
         let mask_bits = vec![0u8; size.div_ceil(16) * 2 * size];
         let mask = CreateBitmap(s, s, 1, 1, Some(mask_bits.as_ptr() as *const c_void));
         let info = ICONINFO {
@@ -203,77 +144,13 @@ struct State {
     shared: Arc<Shared>,
     commands: Sender<TrayCommand>,
     repaint: Box<dyn Fn()>,
-    /// Icons currently in the tray: (id, handle).
-    icons: Vec<(u32, HICON)>,
-    applied_style: u8,
+    icon: Option<HICON>,
     taskbar_created: u32,
     icon_px: usize,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-}
-
-struct Reading {
-    id: u32,
-    label: &'static str,
-    value: Option<f32>,
-    hist: Vec<f32>,
-    rgb: [u8; 3],
-    detail: String,
-}
-
-fn readings(shared: &Shared) -> Vec<Reading> {
-    let snap = shared.snapshot();
-    let p = &snap.perf;
-    let disk = p
-        .disks
-        .iter()
-        .filter(|d| d.has_perf)
-        .max_by(|a, b| a.active_pct.total_cmp(&b.active_pct));
-    let gpu = p
-        .gpus
-        .iter()
-        .filter(|g| g.has_counters)
-        .max_by(|a, b| a.usage.total_cmp(&b.usage));
-    vec![
-        Reading {
-            id: 1,
-            label: "CPU",
-            value: Some(p.cpu.usage),
-            hist: p.cpu.hist_usage.clone(),
-            rgb: CPU_RGB,
-            detail: String::new(),
-        },
-        Reading {
-            id: 2,
-            label: tr("Memory"),
-            value: Some(p.mem.used_pct()),
-            hist: p.mem.hist_used_pct.clone(),
-            rgb: MEM_RGB,
-            detail: format!(
-                " ({:.1} / {:.1} GB)",
-                p.mem.in_use() as f64 / 1073741824.0,
-                p.mem.total as f64 / 1073741824.0
-            ),
-        },
-        Reading {
-            id: 3,
-            label: "GPU",
-            value: gpu.map(|g| g.usage),
-            hist: gpu.map(|g| g.hist_usage.clone()).unwrap_or_default(),
-            rgb: GPU_RGB,
-            detail: String::new(),
-        },
-        Reading {
-            id: 4,
-            label: tr("Disk"),
-            value: disk.map(|d| d.active_pct),
-            hist: disk.map(|d| d.hist_active.clone()).unwrap_or_default(),
-            rgb: DISK_RGB,
-            detail: String::new(),
-        },
-    ]
 }
 
 fn notify_data(hwnd: HWND, id: u32) -> NOTIFYICONDATAW {
@@ -293,97 +170,33 @@ fn copy_to(dst: &mut [u16], text: &str) {
 }
 
 impl State {
-    fn remove_all(&mut self, hwnd: HWND) {
-        for (id, icon) in self.icons.drain(..) {
+    fn remove_icon(&mut self, hwnd: HWND) {
+        if let Some(icon) = self.icon.take() {
             unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &notify_data(hwnd, id));
+                let _ = Shell_NotifyIconW(NIM_DELETE, &notify_data(hwnd, ICON_ID));
                 let _ = DestroyIcon(icon);
             }
         }
     }
 
-    /// Bring the tray in line with the wanted style and the latest sample.
-    fn refresh(&mut self, hwnd: HWND, force_add: bool) {
-        let style = STYLE.load(Ordering::Relaxed);
-        if style != self.applied_style || force_add {
-            self.remove_all(hwnd);
-            self.applied_style = style;
-        }
-        if style == 0 {
+    fn install_icon(&mut self, hwnd: HWND) {
+        self.remove_icon(hwnd);
+        let bgra = brand_icon_bgra(self.icon_px);
+        let Some(icon) = (unsafe { make_icon(self.icon_px, &bgra) }) else {
             return;
-        }
-        let all = readings(&self.shared);
-        let present: Vec<&Reading> = all.iter().filter(|r| r.value.is_some()).collect();
-
-        // (id, pixels, tooltip)
-        let mut wanted: Vec<(u32, Vec<u8>, String)> = Vec::new();
-        if style == 1 {
-            let bars: Vec<(f32, [u8; 3])> = present
-                .iter()
-                .map(|r| (r.value.unwrap_or(0.0) / 100.0, r.rgb))
-                .collect();
-            let mut tip = String::from("Rust Task Manager");
-            for r in &present {
-                tip.push_str(&format!(
-                    "\n{}  {:.0}%{}",
-                    r.label,
-                    r.value.unwrap_or(0.0),
-                    r.detail
-                ));
-            }
-            wanted.push((1, render_meter(self.icon_px, &bars), tip));
+        };
+        let mut data = notify_data(hwnd, ICON_ID);
+        data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+        data.uCallbackMessage = WM_TRAY;
+        data.hIcon = icon;
+        copy_to(&mut data.szTip, shell::WINDOW_TITLE);
+        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
+        if ok {
+            self.icon = Some(icon);
         } else {
-            for r in &present {
-                let tip = format!("{}  {:.0}%{}", r.label, r.value.unwrap_or(0.0), r.detail);
-                wanted.push((r.id, render_graph(self.icon_px, &r.hist, r.rgb), tip));
-            }
-        }
-
-        // Drop icons that are no longer wanted (e.g. GPU counters went away).
-        let keep: Vec<u32> = wanted.iter().map(|w| w.0).collect();
-        let (stay, gone): (Vec<_>, Vec<_>) =
-            self.icons.drain(..).partition(|(id, _)| keep.contains(id));
-        self.icons = stay;
-        for (id, icon) in gone {
+            // The taskbar is not ready yet; "TaskbarCreated" will install us.
             unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &notify_data(hwnd, id));
                 let _ = DestroyIcon(icon);
-            }
-        }
-
-        for (id, pixels, tip) in wanted {
-            let Some(icon) = (unsafe { make_icon(self.icon_px, &pixels) }) else {
-                continue;
-            };
-            let mut data = notify_data(hwnd, id);
-            data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
-            data.uCallbackMessage = WM_TRAY;
-            data.hIcon = icon;
-            copy_to(&mut data.szTip, &tip);
-            let existing = self.icons.iter().position(|(i, _)| *i == id);
-            let ok = unsafe {
-                Shell_NotifyIconW(
-                    if existing.is_some() {
-                        NIM_MODIFY
-                    } else {
-                        NIM_ADD
-                    },
-                    &data,
-                )
-            }
-            .as_bool();
-            match (existing, ok) {
-                (Some(pos), _) => {
-                    let old = std::mem::replace(&mut self.icons[pos].1, icon);
-                    unsafe {
-                        let _ = DestroyIcon(old);
-                    }
-                }
-                (None, true) => self.icons.push((id, icon)),
-                (None, false) => unsafe {
-                    // The taskbar is not there (yet); "TaskbarCreated" will bring us back.
-                    let _ = DestroyIcon(icon);
-                },
             }
         }
     }
@@ -392,10 +205,10 @@ impl State {
         let Some((title, text)) = BALLOON.lock().ok().and_then(|mut b| b.take()) else {
             return;
         };
-        let Some((id, _)) = self.icons.first() else {
+        if self.icon.is_none() {
             return;
-        };
-        let mut data = notify_data(hwnd, *id);
+        }
+        let mut data = notify_data(hwnd, ICON_ID);
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_NONE;
         copy_to(&mut data.szInfoTitle, &title);
@@ -406,28 +219,56 @@ impl State {
     }
 
     fn menu(&mut self, hwnd: HWND) {
+        let cur_metrics = Settings::load().meter_metrics;
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            let item = |id: usize, text: &str, checked: bool| {
+            let item = |m, id: usize, text: &str, checked: bool| {
                 let w = wide(text);
                 let flags = if checked {
                     MF_STRING | MF_CHECKED
                 } else {
                     MF_STRING
                 };
-                let _ = AppendMenuW(menu, flags, id, pcwstr(&w));
+                let _ = AppendMenuW(m, flags, id, pcwstr(&w));
             };
-            item(CMD_OPEN, tr("Open Rust Task Manager"), false);
-            item(CMD_PERFORMANCE, tr("Performance"), false);
-            item(CMD_RUN, tr("Run new task\u{2026}"), false);
+            item(menu, CMD_OPEN, tr("Open Rust Task Manager"), false);
+            item(menu, CMD_PERFORMANCE, tr("Performance"), false);
+            item(menu, CMD_RUN, tr("Run new task\u{2026}"), false);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             item(
+                menu,
+                CMD_TOGGLE_TASKBAR,
+                tr("Show live status on the taskbar"),
+                taskbar::is_active(),
+            );
+            if let Ok(metrics_menu) = CreatePopupMenu() {
+                item(
+                    metrics_menu,
+                    CMD_METRIC_NET,
+                    tr("Network"),
+                    cur_metrics.network,
+                );
+                item(metrics_menu, CMD_METRIC_CPU, "CPU", cur_metrics.cpu);
+                item(metrics_menu, CMD_METRIC_GPU, "GPU", cur_metrics.gpu);
+                item(
+                    metrics_menu,
+                    CMD_METRIC_MEM,
+                    tr("Memory"),
+                    cur_metrics.memory,
+                );
+                item(metrics_menu, CMD_METRIC_DISK, tr("Disk"), cur_metrics.disk);
+                let title = wide(tr("Displayed metrics"));
+                let _ = AppendMenuW(menu, MF_POPUP, metrics_menu.0 as usize, pcwstr(&title));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            item(
+                menu,
                 CMD_AUTOSTART,
                 tr("Start with Windows"),
                 shell::autostart_enabled(),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            item(CMD_EXIT, tr("Exit"), false);
+            item(menu, CMD_EXIT, tr("Exit"), false);
             let _ = SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
 
             let mut pt = POINT::default();
@@ -454,16 +295,55 @@ impl State {
                     show_main_window();
                     (self.repaint)();
                 }
+                CMD_TOGGLE_TASKBAR => {
+                    let show = !taskbar::is_active();
+                    self.mutate_settings(|s| {
+                        s.taskbar = if show {
+                            TaskbarStyle::Graph
+                        } else {
+                            TaskbarStyle::Off
+                        };
+                    });
+                }
+                CMD_METRIC_NET => {
+                    self.mutate_settings(|s| s.meter_metrics.network = !s.meter_metrics.network)
+                }
+                CMD_METRIC_CPU => {
+                    self.mutate_settings(|s| s.meter_metrics.cpu = !s.meter_metrics.cpu)
+                }
+                CMD_METRIC_GPU => {
+                    self.mutate_settings(|s| s.meter_metrics.gpu = !s.meter_metrics.gpu)
+                }
+                CMD_METRIC_MEM => {
+                    self.mutate_settings(|s| s.meter_metrics.memory = !s.meter_metrics.memory)
+                }
+                CMD_METRIC_DISK => {
+                    self.mutate_settings(|s| s.meter_metrics.disk = !s.meter_metrics.disk)
+                }
                 CMD_AUTOSTART => {
                     let _ = shell::set_autostart(!shell::autostart_enabled());
                 }
                 CMD_EXIT => {
-                    self.remove_all(hwnd);
+                    self.remove_icon(hwnd);
+                    taskbar::shutdown();
                     exit_app(&self.shared);
                 }
                 _ => {}
             }
         }
+    }
+
+    fn mutate_settings(&mut self, f: impl FnOnce(&mut Settings)) {
+        let updated = Settings::update_on_disk(f);
+        taskbar::set_config(
+            updated.taskbar,
+            updated.meter_metrics,
+            updated.taskbar_offset_x,
+        );
+        self.shared
+            .set_tray_active(updated.taskbar != TaskbarStyle::Off && updated.meter_metrics.any());
+        let _ = self.commands.send(TrayCommand::SettingsUpdated);
+        (self.repaint)();
     }
 
     fn open(&mut self, tab: Option<Tab>) {
@@ -501,23 +381,23 @@ unsafe extern "system" fn wnd_proc(
                 }
                 true
             }
-            WM_REFRESH => {
-                state.refresh(hwnd, false);
-                true
-            }
             WM_BALLOON => {
                 state.balloon(hwnd);
                 true
             }
             WM_SHUTDOWN => {
-                state.remove_all(hwnd);
+                state.remove_icon(hwnd);
                 unsafe { PostQuitMessage(0) };
                 true
             }
             m if m == state.taskbar_created && m != 0 => {
-                // Explorer restarted: our icons are gone, put them back.
-                state.icons.clear();
-                state.refresh(hwnd, true);
+                // Explorer restarted: our icon is gone, put it back.
+                if let Some(old) = state.icon.take() {
+                    unsafe {
+                        let _ = DestroyIcon(old);
+                    }
+                }
+                state.install_icon(hwnd);
                 true
             }
             _ => false,
@@ -530,14 +410,12 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-/// Start the tray thread. `repaint` wakes the main window after the tray asked it for something.
+/// Start the tray thread with the static brand icon.
 pub fn spawn(
     shared: Arc<Shared>,
-    style: TrayStyle,
     commands: Sender<TrayCommand>,
     repaint: impl Fn() + Send + 'static,
 ) {
-    STYLE.store(style_to_u8(style), Ordering::Relaxed);
     let _ = std::thread::Builder::new()
         .name("tray".into())
         .spawn(move || unsafe {
@@ -568,24 +446,25 @@ pub fn spawn(
             };
             let created = wide("TaskbarCreated");
             STATE.with(|s| {
-                *s.borrow_mut() = Some(State {
+                let mut st = State {
                     shared,
                     commands,
                     repaint: Box::new(repaint),
-                    icons: Vec::new(),
-                    applied_style: 0,
+                    icon: None,
                     taskbar_created: RegisterWindowMessageW(pcwstr(&created)),
                     icon_px: (GetSystemMetrics(SM_CXSMICON).clamp(16, 64)) as usize,
-                });
+                };
+                st.install_icon(hwnd);
+                *s.borrow_mut() = Some(st);
             });
             TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-            let _ = PostMessageW(Some(hwnd), WM_REFRESH, WPARAM(0), LPARAM(0));
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            STATE.with(|s| *s.borrow_mut() = None);
             TRAY_HWND.store(0, Ordering::Relaxed);
         });
 }
@@ -599,20 +478,8 @@ fn post(msg: u32) {
     }
 }
 
-/// A new sample is available (called from the sampler thread).
-pub fn notify_update() {
-    if STYLE.load(Ordering::Relaxed) != 0 {
-        post(WM_REFRESH);
-    }
-}
-
-pub fn set_style(style: TrayStyle) {
-    STYLE.store(style_to_u8(style), Ordering::Relaxed);
-    post(WM_REFRESH);
-}
-
 pub fn is_active() -> bool {
-    STYLE.load(Ordering::Relaxed) != 0 && TRAY_HWND.load(Ordering::Relaxed) != 0
+    TRAY_HWND.load(Ordering::Relaxed) != 0
 }
 
 /// Show a notification from the tray icon.
@@ -623,10 +490,9 @@ pub fn balloon(title: &str, text: &str) {
     post(WM_BALLOON);
 }
 
-/// Remove the icons (on exit).
+/// Remove the icon (on exit).
 pub fn shutdown() {
     post(WM_SHUTDOWN);
-    // Give the tray thread a moment to delete its icons before the process ends.
     for _ in 0..40 {
         if TRAY_HWND.load(Ordering::Relaxed) == 0 {
             break;
@@ -641,7 +507,7 @@ pub fn window_wants_frames() -> bool {
     h.0.is_null() || unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
 }
 
-fn main_window_shown() -> bool {
+pub(crate) fn main_window_shown() -> bool {
     let h = shell::main_hwnd();
     !h.0.is_null() && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
 }
@@ -721,96 +587,15 @@ fn exit_app(shared: &Arc<Shared>) -> ! {
 mod tests {
     use super::*;
 
-    fn pixel(px: &[u8], size: usize, x: usize, y: usize) -> [u8; 4] {
-        let i = (y * size + x) * 4;
-        [px[i + 2], px[i + 1], px[i], px[i + 3]]
-    }
-
     #[test]
-    fn meter_bars_reflect_values() {
-        for size in [16usize, 20, 24, 32] {
-            let px = render_meter(
-                size,
-                &[
-                    (1.0, CPU_RGB),
-                    (0.5, MEM_RGB),
-                    (0.0, GPU_RGB),
-                    (0.25, DISK_RGB),
-                ],
-            );
+    fn brand_icon_scales_cleanly() {
+        for size in [16usize, 20, 24, 32, 64] {
+            let px = brand_icon_bgra(size);
             assert_eq!(px.len(), size * size * 4);
-            // corners are transparent, the centre is opaque
-            assert_eq!(pixel(&px, size, 0, 0)[3], 0);
-            assert_eq!(pixel(&px, size, size / 2, size / 2)[3], 255);
-            // alpha is only ever 0 or 255
-            assert!(px.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255));
-            let count = |rgb: [u8; 3]| {
-                px.chunks_exact(4)
-                    .filter(|p| p[2] == rgb[0] && p[1] == rgb[1] && p[0] == rgb[2])
-                    .count()
-            };
-            // full bar > half bar > quarter bar > empty bar (which still shows one row)
-            assert!(count(CPU_RGB) > count(MEM_RGB));
-            assert!(count(MEM_RGB) > count(DISK_RGB));
-            assert!(count(DISK_RGB) > count(GPU_RGB));
-            assert!(count(GPU_RGB) > 0);
+            // Transparent outer corner, opaque brand centre.
+            assert_eq!(px[3], 0);
+            let mid = ((size / 2) * size + (size / 2)) * 4;
+            assert!(px[mid + 3] > 200);
         }
-    }
-
-    /// Not a check: when `RTM_TRAY_PREVIEW` names a file, writes the icons as raw BGRA
-    /// (five 32x32 images: the meter, then one graph each) for the README picture.
-    #[test]
-    fn write_preview_when_asked() {
-        let Ok(path) = std::env::var("RTM_TRAY_PREVIEW") else {
-            return;
-        };
-        let wave = |base: f32, amp: f32| -> Vec<f32> {
-            (0..60)
-                .map(|i| {
-                    (base + amp * ((i as f32) * 0.45).sin() + amp * 0.5 * ((i as f32) * 1.3).cos())
-                        .clamp(2.0, 100.0)
-                })
-                .collect()
-        };
-        let (cpu, mem, gpu, disk) = (
-            wave(38.0, 22.0),
-            wave(61.0, 3.0),
-            wave(24.0, 16.0),
-            wave(9.0, 8.0),
-        );
-        let last = |h: &Vec<f32>| h[h.len() - 1] / 100.0;
-        let mut out = render_meter(
-            32,
-            &[
-                (last(&cpu), CPU_RGB),
-                (last(&mem), MEM_RGB),
-                (last(&gpu), GPU_RGB),
-                (last(&disk), DISK_RGB),
-            ],
-        );
-        for (h, rgb) in [
-            (&cpu, CPU_RGB),
-            (&mem, MEM_RGB),
-            (&gpu, GPU_RGB),
-            (&disk, DISK_RGB),
-        ] {
-            out.extend(render_graph(32, h, rgb));
-        }
-        std::fs::write(path, out).unwrap();
-    }
-
-    #[test]
-    fn graph_is_right_aligned() {
-        let size = 16;
-        let px = render_graph(size, &[100.0], CPU_RGB);
-        let pad = 2;
-        // newest sample fills the right-most column up to the top
-        assert_eq!(&pixel(&px, size, size - pad - 1, pad)[..3], &CPU_RGB);
-        // nothing was recorded for the left-most column
-        assert_eq!(&pixel(&px, size, pad, size - pad - 1)[..3], &TILE);
-        // more samples than columns, or none at all, must not panic
-        let _ = render_graph(size, &vec![50.0; 500], MEM_RGB);
-        let _ = render_graph(size, &[], MEM_RGB);
-        let _ = render_meter(size, &[]);
     }
 }

@@ -8,8 +8,11 @@ use super::theme::Palette;
 use super::widgets::{chevron, help_mark, primary_button, step_mark, strong, switch};
 use super::{Action, Env};
 use crate::i18n::{Language, tr, trf};
-use crate::settings::{Tab, ThemePref, TrayStyle, UpdateSpeed};
-use eframe::egui::{self, Align, Layout, Response, RichText, Sense, Stroke, Ui, vec2};
+use crate::settings::{Tab, TaskbarStyle, ThemePref, UpdateSpeed};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, Response, RichText, Sense,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2,
+};
 use std::time::{Duration, Instant};
 
 /// UI frames drawn per second (x10), averaged over five seconds.
@@ -48,8 +51,11 @@ pub struct State {
     advanced_open: bool,
     timings_open: bool,
     explain_open: bool,
-    /// Meter style to return to when the meter is switched back on.
-    last_tray: Option<TrayStyle>,
+    /// Taskbar style to return to when the taskbar status bar is switched back on.
+    last_taskbar: Option<TaskbarStyle>,
+    /// Live preview texture rendered directly by `crate::taskbar::render_preview_rgba`.
+    preview_tex: Option<TextureHandle>,
+    preview_key: Option<(u64, TaskbarStyle, u8, bool, bool, u32)>,
 }
 
 impl State {
@@ -424,28 +430,70 @@ impl State {
             });
 
             heading(ui, &pal, tr("Taskbar meter"));
-            let mut meter_on = env.settings.tray != TrayStyle::Off;
+            let mut taskbar_on = env.settings.taskbar != TaskbarStyle::Off;
             card(ui, &pal, |rows| {
                 if rows.toggle(
-                    tr("Show the meter by the clock"),
-                    Some(tr("CPU, memory, GPU and disk at the end of the taskbar. Hidden? Open the ^ menu there and drag the meter onto the taskbar.")),
-                    &mut meter_on,
+                    tr("Show live status on the taskbar"),
+                    Some(tr("Animated graphs or level bars right on the taskbar. Drag horizontally to reposition, right-click for options.")),
+                    &mut taskbar_on,
                 ) {
-                    if meter_on {
-                        env.settings.tray = self.last_tray.unwrap_or(TrayStyle::Meter);
+                    if taskbar_on {
+                        env.settings.taskbar = self.last_taskbar.unwrap_or(TaskbarStyle::Graph);
                     } else {
-                        self.last_tray = Some(env.settings.tray);
-                        env.settings.tray = TrayStyle::Off;
+                        self.last_taskbar = Some(env.settings.taskbar);
+                        env.settings.taskbar = TaskbarStyle::Off;
                     }
                     changed = true;
                 }
-                rows.enabled = meter_on;
-                let mut style = if meter_on { env.settings.tray } else { self.last_tray.unwrap_or(TrayStyle::Meter) };
-                let styles: Vec<TrayStyle> = TrayStyle::ALL.into_iter().filter(|s| *s != TrayStyle::Off).collect();
-                if rows.choice("meter-style", tr("Meter style"), &mut style, &styles, |t| tr(t.label())) {
-                    env.settings.tray = style;
+                rows.enabled = taskbar_on;
+                let mut tb_style = if taskbar_on {
+                    env.settings.taskbar
+                } else {
+                    self.last_taskbar.unwrap_or(TaskbarStyle::Graph)
+                };
+                let tb_styles: Vec<TaskbarStyle> = TaskbarStyle::ALL
+                    .into_iter()
+                    .filter(|s| *s != TaskbarStyle::Off)
+                    .collect();
+                if rows.choice("taskbar-style", tr("Taskbar style"), &mut tb_style, &tb_styles, |t| tr(t.label())) {
+                    env.settings.taskbar = tb_style;
                     changed = true;
                 }
+                if taskbar_on
+                    && env.settings.taskbar_offset_x != 0
+                    && rows.action(tr("Taskbar position"), None, tr("Reset"))
+                {
+                    env.settings.taskbar_offset_x = 0;
+                    changed = true;
+                }
+
+                rows.row(
+                    tr("Displayed metrics"),
+                    Some(tr("Choose which resources appear on the taskbar status bar.")),
+                    false,
+                    |ui| {
+                        // `rows.row` lays controls out right-to-left, so emit chips in reverse
+                        // order to keep visual order Network -> CPU -> GPU -> Memory -> Disk
+                        // cleanly right-aligned without colliding with the left label.
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let m = &mut env.settings.meter_metrics;
+                        changed |= metric_chip(ui, &pal, tr("Disk"), pal.disk, &mut m.disk);
+                        changed |= metric_chip(ui, &pal, tr("Memory"), pal.memory, &mut m.memory);
+                        changed |= metric_chip(ui, &pal, "GPU", pal.gpu, &mut m.gpu);
+                        changed |= metric_chip(ui, &pal, "CPU", pal.cpu, &mut m.cpu);
+                        changed |= metric_chip(ui, &pal, tr("Network"), pal.network, &mut m.network);
+                    },
+                );
+
+                rows.line();
+                self.taskbar_preview(
+                    rows.ui,
+                    &pal,
+                    env.snap,
+                    tb_style,
+                    env.settings.meter_metrics,
+                    taskbar_on,
+                );
             });
 
             heading(ui, &pal, tr("Behavior"));
@@ -455,13 +503,11 @@ impl State {
                     self.autostart = autostart;
                     env.actions.push(Action::SetAutostart(autostart));
                 }
-                rows.enabled = meter_on;
                 changed |= rows.toggle(
                     tr("Keep running when the window is closed"),
                     Some(tr("The window reopens instantly from the meter. Ctrl+Q quits completely.")),
                     &mut env.settings.close_to_tray,
                 );
-                rows.enabled = true;
                 changed |= rows.toggle(tr("Always on top"), None, &mut env.settings.always_on_top);
                 changed |= rows.toggle(
                     tr("Confirm before ending a process"),
@@ -513,6 +559,122 @@ impl State {
         if changed {
             env.actions.push(Action::SettingsChanged);
         }
+    }
+
+    /// Live preview that renders directly via the taskbar overlay's own pixel renderer.
+    fn taskbar_preview(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        snap: &crate::model::Snapshot,
+        style: TaskbarStyle,
+        metrics: crate::settings::MeterMetrics,
+        enabled: bool,
+    ) {
+        ui.add_space(8.0);
+        ui.label(RichText::new(tr("Preview")).size(12.0).color(pal.text_dim));
+        ui.add_space(5.0);
+
+        let light_tb = crate::taskbar::is_light_taskbar();
+        let (strip_bg, strip_border, strip_top) = if light_tb {
+            (
+                Color32::from_rgb(0xe8, 0xec, 0xf2),
+                Color32::from_rgb(0xcd, 0xd4, 0xde),
+                Color32::from_rgb(0xf6, 0xf8, 0xfb),
+            )
+        } else {
+            (
+                Color32::from_rgb(0x1b, 0x1e, 0x24),
+                Color32::from_rgb(0x31, 0x36, 0x40),
+                Color32::from_rgb(0x2a, 0x2f, 0x38),
+            )
+        };
+
+        let strip_w = ui.available_width().max(120.0);
+        let strip_h = 52.0;
+        let (strip_rect, _resp) = ui.allocate_exact_size(vec2(strip_w, strip_h), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(strip_rect, CornerRadius::same(6), strip_bg);
+        p.hline(
+            (strip_rect.left() + 6.0)..=(strip_rect.right() - 6.0),
+            strip_rect.top() + 1.0,
+            Stroke::new(1.0, strip_top),
+        );
+        p.rect_stroke(
+            strip_rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, strip_border),
+            StrokeKind::Inside,
+        );
+
+        if !metrics.any() {
+            let msg_col = if light_tb {
+                Color32::from_rgb(0x50, 0x56, 0x60)
+            } else {
+                Color32::from_rgb(0x9a, 0xa2, 0xae)
+            };
+            p.text(
+                strip_rect.center(),
+                Align2::CENTER_CENTER,
+                tr("Select at least one metric to display."),
+                FontId::proportional(12.0),
+                msg_col,
+            );
+            ui.add_space(10.0);
+            return;
+        }
+
+        let scale = ui.ctx().pixels_per_point().clamp(1.0, 3.0);
+        let scale_x100 = (scale * 100.0).round() as u32;
+        let hovered = enabled && ui.rect_contains_pointer(strip_rect);
+        let key = (
+            snap.seq,
+            style,
+            metrics.to_bits(),
+            light_tb,
+            hovered,
+            scale_x100,
+        );
+        if self.preview_key != Some(key) || self.preview_tex.is_none() {
+            let (w, h, rgba) =
+                crate::taskbar::render_preview_rgba(style, metrics, snap, light_tb, hovered, scale);
+            let image = egui::ColorImage::from_rgba_premultiplied([w, h], &rgba);
+            match &mut self.preview_tex {
+                Some(tex) => tex.set(image, TextureOptions::LINEAR),
+                None => {
+                    self.preview_tex = Some(ui.ctx().load_texture(
+                        "taskbar-live-preview",
+                        image,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            self.preview_key = Some(key);
+        }
+
+        if let Some(tex) = &self.preview_tex {
+            let [px_w, px_h] = tex.size();
+            let mut draw_size = vec2(px_w as f32 / scale, px_h as f32 / scale);
+            let max_w = (strip_rect.width() - 16.0).max(32.0);
+            let max_h = (strip_rect.height() - 6.0).max(20.0);
+            if draw_size.x > max_w || draw_size.y > max_h {
+                let fit = (max_w / draw_size.x).min(max_h / draw_size.y);
+                draw_size *= fit;
+            }
+            let img_rect = Rect::from_center_size(strip_rect.center(), draw_size);
+            let tint = if enabled {
+                Color32::WHITE
+            } else {
+                Color32::from_white_alpha(120)
+            };
+            p.image(
+                tex.id(),
+                img_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                tint,
+            );
+        }
+        ui.add_space(10.0);
     }
 
     /// Things most people never need: what the program costs, and the installation details.
@@ -644,6 +806,66 @@ fn on_card(ui: &mut Ui, pal: &Palette) {
     let w = &mut ui.visuals_mut().widgets;
     w.inactive.weak_bg_fill = pal.surface;
     w.inactive.bg_fill = pal.surface;
+}
+
+/// Toggle chip with a coloured resource dot for selecting displayed taskbar metrics.
+/// Uses an exact self-contained allocation so it aligns cleanly in both LTR and RTL rows.
+fn metric_chip(ui: &mut Ui, pal: &Palette, label: &str, color: Color32, on: &mut bool) -> bool {
+    let text_col = if *on { pal.text } else { pal.text_dim };
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), FontId::proportional(12.0), text_col);
+    let pad_x = 8.0;
+    let dot_r = 3.2;
+    let dot_d = dot_r * 2.0;
+    let gap = 5.0;
+    let chip_w = (pad_x + dot_d + gap + galley.size().x + pad_x).ceil();
+    let chip_h = 24.0;
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(chip_w, chip_h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if *on {
+            color.gamma_multiply(if pal.dark {
+                if resp.hovered() { 0.32 } else { 0.24 }
+            } else if resp.hovered() {
+                0.22
+            } else {
+                0.16
+            })
+        } else if resp.hovered() {
+            pal.hover
+        } else {
+            pal.surface
+        };
+        let border = if *on { color } else { pal.border };
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(12), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        p.circle_filled(
+            pos2(rect.left() + pad_x + dot_r, rect.center().y),
+            dot_r,
+            if *on { color } else { pal.axis },
+        );
+        p.galley(
+            pos2(
+                rect.left() + pad_x + dot_d + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+    }
+    if resp.clicked() {
+        *on = !*on;
+        true
+    } else {
+        false
+    }
 }
 
 fn heading(ui: &mut Ui, pal: &Palette, text: &str) {

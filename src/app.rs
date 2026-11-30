@@ -4,8 +4,9 @@
 use crate::collector::{self, Shared};
 use crate::i18n::{tr, trf};
 use crate::model::{ProcKind, Snapshot};
-use crate::settings::{Settings, Tab, TrayStyle, UpdateSpeed};
+use crate::settings::{Settings, Tab, TaskbarStyle, UpdateSpeed};
 use crate::sys::{self, process, services, shell, startup, users};
+use crate::taskbar;
 use crate::tray::{self, TrayCommand};
 use crate::ui::performance::{self, Vital};
 use crate::ui::theme::{self, Palette};
@@ -136,7 +137,7 @@ pub fn run(opts: Options) {
         .with_icon(icon);
     // A hidden start: the windowing library always shows the window after its first frame, so
     // it is created far off-screen and hidden (and moved back) on the second frame.
-    let start_hidden = opts.start_hidden && settings.tray != TrayStyle::Off;
+    let start_hidden = opts.start_hidden;
     if start_hidden {
         viewport = viewport.with_position([-32000.0, -32000.0]);
     }
@@ -214,20 +215,30 @@ impl App {
             settings.update_speed == UpdateSpeed::Paused,
             settings.monitor_gpu,
             move || {
-                // No frames while the window is hidden or minimized: the tray meter is all
-                // that needs the new sample then.
+                // No frames while the window is hidden or minimized: only the taskbar status bar
+                // needs the new sample then.
                 if tray::window_wants_frames() {
                     repaint.request_repaint();
                 }
-                tray::notify_update();
+                taskbar::notify_update();
             },
         );
         let (tray_tx, tray_rx) = channel();
-        shared.set_tray_active(settings.tray != TrayStyle::Off);
+        let meter_active = settings.taskbar != TaskbarStyle::Off && settings.meter_metrics.any();
+        shared.set_tray_active(meter_active);
         let repaint = ctx.clone();
-        tray::spawn(shared.clone(), settings.tray, tray_tx, move || {
+        tray::spawn(shared.clone(), tray_tx.clone(), move || {
             repaint.request_repaint()
         });
+        let repaint = ctx.clone();
+        taskbar::spawn(
+            shared.clone(),
+            settings.taskbar,
+            settings.meter_metrics,
+            settings.taskbar_offset_x,
+            tray_tx,
+            move || repaint.request_repaint(),
+        );
         let (jobs_tx, jobs_rx) = channel();
         Self {
             shared,
@@ -329,9 +340,14 @@ impl App {
             self.settings.update_speed == UpdateSpeed::Paused,
         );
         self.shared.set_gpu_enabled(self.settings.monitor_gpu);
-        self.shared
-            .set_tray_active(self.settings.tray != TrayStyle::Off);
-        tray::set_style(self.settings.tray);
+        let meter_active =
+            self.settings.taskbar != TaskbarStyle::Off && self.settings.meter_metrics.any();
+        self.shared.set_tray_active(meter_active);
+        taskbar::set_config(
+            self.settings.taskbar,
+            self.settings.meter_metrics,
+            self.settings.taskbar_offset_x,
+        );
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             if self.settings.always_on_top {
                 egui::WindowLevel::AlwaysOnTop
@@ -1108,15 +1124,15 @@ impl eframe::App for App {
             }
         }
 
-        // Closing the window keeps the program running behind its tray icon.
+        // Closing the window keeps the program running behind its tray/taskbar meter.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
             && self.settings.close_to_tray
-            && tray::is_active()
+            && (tray::is_active() || taskbar::is_active())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             tray::hide_main_window();
-            if !self.settings.tray_hint_shown {
+            if !self.settings.tray_hint_shown && tray::is_active() {
                 self.settings.tray_hint_shown = true;
                 self.settings.save();
                 tray::balloon(
@@ -1132,6 +1148,15 @@ impl eframe::App for App {
                 TrayCommand::Open(Some(tab)) => self.tab = tab,
                 TrayCommand::Open(None) => {}
                 TrayCommand::RunTask => actions.push(Action::RunTaskDialog),
+                TrayCommand::SettingsUpdated => {
+                    let disk = Settings::load();
+                    self.settings.taskbar = disk.taskbar;
+                    self.settings.meter_metrics = disk.meter_metrics;
+                    self.settings.taskbar_offset_x = disk.taskbar_offset_x;
+                    let meter_active = self.settings.taskbar != TaskbarStyle::Off
+                        && self.settings.meter_metrics.any();
+                    self.shared.set_tray_active(meter_active);
+                }
             }
         }
         // A change handed to the elevated helper: report it once Windows shows it.
@@ -1405,6 +1430,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        taskbar::shutdown();
         tray::shutdown();
         self.settings.save();
         self.shared.quit();
