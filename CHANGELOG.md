@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0
+
+Added
+- Live animated Windows taskbar status bar (`Sparkline graphs` and `Level bars`) with selectable metrics (Network, CPU, GPU, Memory, Disk), horizontal drag repositioning, hover detail card, right-click menu, automatic light/dark taskbar theme matching, and fullscreen auto-hide.
+- Live taskbar preview in Settings rendered directly from the taskbar overlay's own pixel pipeline, updating immediately with style, metrics, live readings, and hover state.
+
+Changed
+- Replaced the dynamic tray meter icon with a crisp static brand icon in the notification area while moving live metrics to the taskbar status bar.
+
+Fixed
+- Eliminated brief black flashes on the taskbar overlay and hover tooltip during hover, drag, Z-order changes, and style/metric switches by disabling DWM window transitions/NC rendering, intercepting layered paint/erase messages, and reusing persistent DIB surfaces with atomic `UpdateLayeredWindow` updates.
+- Fixed misalignment in the Settings "Displayed metrics" row and improved taskbar network arrow/value alignment across DPI scales.
+- Rebuilt the Processes table before resolving selections so toolbar actions and keyboard shortcuts stay consistent after snapshot reordering.
+
 ## 0.3.0
 
 Added

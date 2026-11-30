@@ -224,8 +224,7 @@ impl App {
             },
         );
         let (tray_tx, tray_rx) = channel();
-        let meter_active =
-            settings.taskbar != TaskbarStyle::Off && settings.meter_metrics.any();
+        let meter_active = settings.taskbar != TaskbarStyle::Off && settings.meter_metrics.any();
         shared.set_tray_active(meter_active);
         let repaint = ctx.clone();
         tray::spawn(shared.clone(), tray_tx.clone(), move || {
