@@ -1,6 +1,6 @@
 [package]
 name = "rtm"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 description = "A fast replacement for the Windows Task Manager, with a live meter in the taskbar"
 license = "MIT"
@@ -53,6 +53,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
