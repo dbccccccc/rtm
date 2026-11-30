@@ -2,6 +2,7 @@
 
 use super::widgets::{cell_text, fmt_bytes, fmt_cpu_time, fmt_time, right_text};
 use super::{Action, Env, ci_cmp, header_cell, matches, toggle_sort};
+use crate::i18n::{tr, trf};
 use eframe::egui::{self, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 use std::sync::Arc;
@@ -37,7 +38,7 @@ impl Default for State {
 
 impl State {
     pub fn toolbar(&mut self, ui: &mut Ui, env: &mut Env) {
-        if ui.button("Delete usage history").clicked() {
+        if ui.button(tr("Delete usage history")).clicked() {
             env.actions.push(Action::ClearHistory);
         }
     }
@@ -74,9 +75,9 @@ impl State {
         ui.horizontal(|ui| {
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(format!(
-                    "Resource use recorded since {} while Rust Task Manager was running.",
-                    fmt_time(hist.since_unix)
+                egui::RichText::new(trf(
+                    "Resource use recorded since {0} while Rust Task Manager was running.",
+                    &[&(fmt_time(hist.since_unix))],
                 ))
                 .color(pal.text_dim),
             );
@@ -102,11 +103,11 @@ impl State {
             .min_scrolled_height(0.0)
             .header(28.0, |mut h| {
                 for (label, col, right) in [
-                    ("Name", Col::Name, false),
-                    ("CPU time", Col::Cpu, true),
-                    ("Network", Col::Network, true),
-                    ("Disk read", Col::Read, true),
-                    ("Disk written", Col::Write, true),
+                    (tr("Name"), Col::Name, false),
+                    (tr("CPU time"), Col::Cpu, true),
+                    (tr("Network"), Col::Network, true),
+                    (tr("Disk read"), Col::Read, true),
+                    (tr("Disk written"), Col::Write, true),
                 ] {
                     h.col(|ui| {
                         if header_cell(ui, &pal, label, None, right, sorted(col)) {

@@ -3,6 +3,7 @@
 use super::theme::Resource;
 use super::widgets::{cell_text, chevron, fmt_bits, fmt_mem, fmt_pct, fmt_rate, heat_cell, strong};
 use super::{Action, Env, header_cell};
+use crate::i18n::tr;
 use crate::model::{Proc, UserSession};
 use eframe::egui::{self, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
@@ -47,19 +48,21 @@ impl State {
             .map(|u| (u.session_id, u.user.clone(), u.is_current));
         let has = sel.is_some();
         if ui
-            .add_enabled(has, egui::Button::new("Send message"))
+            .add_enabled(has, egui::Button::new(tr("Send message")))
             .clicked()
             && let Some((id, user, _)) = sel.clone()
         {
             env.actions.push(Action::SendMessageDialog(id, user));
         }
-        if ui.add_enabled(has, egui::Button::new("Sign off")).clicked()
+        if ui
+            .add_enabled(has, egui::Button::new(tr("Sign off")))
+            .clicked()
             && let Some((id, user, _)) = sel.clone()
         {
             env.actions.push(Action::SignOff(id, user));
         }
         if ui
-            .add_enabled(has, egui::Button::new("Disconnect"))
+            .add_enabled(has, egui::Button::new(tr("Disconnect")))
             .clicked()
             && let Some((id, _, _)) = sel
         {
@@ -80,7 +83,8 @@ impl State {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    egui::RichText::new("No signed-in users were reported.").color(pal.text_dim),
+                    egui::RichText::new(tr("No signed-in users were reported."))
+                        .color(pal.text_dim),
                 )
             });
             return;
@@ -161,12 +165,12 @@ impl State {
             .min_scrolled_height(0.0)
             .header(28.0, |mut h| {
                 for (label, right) in [
-                    ("User", false),
-                    ("Status", false),
+                    (tr("User"), false),
+                    (tr("Status"), false),
                     ("CPU", true),
-                    ("Memory", true),
-                    ("Disk", true),
-                    ("Network", true),
+                    (tr("Memory"), true),
+                    (tr("Disk"), true),
+                    (tr("Network"), true),
                     ("GPU", true),
                 ] {
                     h.col(|ui| {
@@ -193,7 +197,7 @@ impl State {
                             };
                             ui.label(strong(format!("{name} ({})", t.count), 13.5).color(pal.text));
                         });
-                        row.col(|ui| cell_text(ui, &u.state, pal.text_dim));
+                        row.col(|ui| cell_text(ui, tr(&u.state), pal.text_dim));
                         row.col(|ui| {
                             heat_cell(ui, &fmt_pct(t.cpu), t.cpu / 40.0, Resource::Cpu, &pal)
                         });
@@ -240,23 +244,23 @@ impl State {
                         }
                         resp.context_menu(|ui| {
                             if ui
-                                .button(if open { "Collapse" } else { "Expand" })
+                                .button(if open { tr("Collapse") } else { tr("Expand") })
                                 .clicked()
                             {
                                 toggle = Some(u.session_id);
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Disconnect").clicked() {
+                            if ui.button(tr("Disconnect")).clicked() {
                                 env.actions.push(Action::Disconnect(u.session_id));
                                 ui.close();
                             }
-                            if ui.button("Sign off").clicked() {
+                            if ui.button(tr("Sign off")).clicked() {
                                 env.actions
                                     .push(Action::SignOff(u.session_id, u.user.clone()));
                                 ui.close();
                             }
-                            if ui.button("Send message\u{2026}").clicked() {
+                            if ui.button(tr("Send message\u{2026}")).clicked() {
                                 env.actions
                                     .push(Action::SendMessageDialog(u.session_id, u.user.clone()));
                                 ui.close();
@@ -272,7 +276,7 @@ impl State {
                         });
                         row.col(|ui| {
                             if p.status != crate::model::ProcStatus::Running {
-                                cell_text(ui, p.status.label(), pal.text_dim);
+                                cell_text(ui, tr(p.status.label()), pal.text_dim);
                             }
                         });
                         row.col(|ui| {
@@ -314,7 +318,7 @@ impl State {
                         });
                         let resp = row.response();
                         resp.context_menu(|ui| {
-                            if ui.button("End task").clicked() {
+                            if ui.button(tr("End task")).clicked() {
                                 env.actions.push(Action::EndProcesses {
                                     pids: vec![(p.pid, p.name.to_string())],
                                     tree: false,
@@ -322,14 +326,14 @@ impl State {
                                 });
                                 ui.close();
                             }
-                            if ui.button("Go to details").clicked() {
+                            if ui.button(tr("Go to details")).clicked() {
                                 env.actions.push(Action::GoToDetails(p.key()));
                                 ui.close();
                             }
                             if ui
                                 .add_enabled(
                                     !p.exe.is_empty(),
-                                    egui::Button::new("Open file location"),
+                                    egui::Button::new(tr("Open file location")),
                                 )
                                 .clicked()
                             {

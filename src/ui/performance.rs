@@ -5,6 +5,7 @@ use super::theme::{Palette, Resource};
 use super::widgets::{
     Graph, Series, fmt_bits, fmt_bytes, fmt_rate, fmt_uptime, nice_max, paint_sparkline, strong,
 };
+use crate::i18n::{tr, trf};
 use crate::model::{DiskInfo, GpuInfo, HISTORY_LEN, NetInfo, Snapshot};
 use crate::settings::CpuGraphMode;
 use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Ui, pos2, vec2};
@@ -71,7 +72,7 @@ pub fn vitals(snap: &Snapshot) -> Vec<Vital> {
         },
         Vital {
             sel: PerfSel::Memory,
-            label: "Memory",
+            label: tr("Memory"),
             value: format!("{:.0}%", p.mem.used_pct()),
             hist: p.mem.hist_used_pct.clone(),
             max: 100.0,
@@ -86,7 +87,7 @@ pub fn vitals(snap: &Snapshot) -> Vec<Vital> {
     {
         v.push(Vital {
             sel: PerfSel::Disk(d.index),
-            label: "Disk",
+            label: tr("Disk"),
             value: format!("{:.0}%", d.active_pct),
             hist: d.hist_active.clone(),
             max: 100.0,
@@ -103,7 +104,7 @@ pub fn vitals(snap: &Snapshot) -> Vec<Vital> {
         let max = nice_max(hist.iter().copied().fold(0.0, f32::max), 100_000.0);
         v.push(Vital {
             sel: PerfSel::Net(first.key),
-            label: "Network",
+            label: tr("Network"),
             value: fmt_bits(total),
             hist,
             max,
@@ -272,7 +273,7 @@ impl State {
         });
         entries.push(Entry {
             sel: PerfSel::Memory,
-            title: "Memory".into(),
+            title: tr("Memory").into(),
             line1: format!(
                 "{:.1}/{:.1} GB ({})",
                 perf.mem.in_use() as f64 / 1073741824.0,
@@ -288,7 +289,7 @@ impl State {
             entries.push(Entry {
                 sel: PerfSel::Disk(d.index),
                 title: d.title(),
-                line1: d.kind.clone(),
+                line1: tr(&d.kind).to_string(),
                 line2: if d.has_perf {
                     pct(d.active_pct)
                 } else {
@@ -302,9 +303,13 @@ impl State {
         for (n, sum) in perf.nets.iter().zip(&net_sums) {
             entries.push(Entry {
                 sel: PerfSel::Net(n.key),
-                title: n.kind.clone(),
+                title: tr(&n.kind).to_string(),
                 line1: n.alias.clone(),
-                line2: format!("S: {}  R: {}", fmt_bits(n.send_bps), fmt_bits(n.recv_bps)),
+                line2: format!(
+                    "\u{2191} {}  \u{2193} {}",
+                    fmt_bits(n.send_bps),
+                    fmt_bits(n.recv_bps)
+                ),
                 hist: sum,
                 max: nice_max(sum.iter().copied().fold(0.0, f32::max), 100_000.0),
                 color: pal.network,
@@ -457,11 +462,11 @@ fn cpu_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
 
     ui.horizontal(|ui| {
         let mut mode = env.settings.cpu_graph;
-        ui.selectable_value(&mut mode, CpuGraphMode::Overall, "Overall utilization");
-        ui.selectable_value(&mut mode, CpuGraphMode::Logical, "Logical processors");
+        ui.selectable_value(&mut mode, CpuGraphMode::Overall, tr("Overall utilization"));
+        ui.selectable_value(&mut mode, CpuGraphMode::Logical, tr("Logical processors"));
         ui.add_space(8.0);
         let mut kernel = env.settings.show_kernel_times;
-        ui.checkbox(&mut kernel, "Show kernel times");
+        ui.checkbox(&mut kernel, tr("Show kernel times"));
         if mode != env.settings.cpu_graph || kernel != env.settings.show_kernel_times {
             env.settings.cpu_graph = mode;
             env.settings.show_kernel_times = kernel;
@@ -479,7 +484,7 @@ fn cpu_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
                 color: pal.cpu,
                 fill: true,
                 dashed: false,
-                label: if kernel { "Total" } else { "" },
+                label: if kernel { tr("Total") } else { "" },
             }];
             if kernel {
                 series.push(Series {
@@ -487,7 +492,7 @@ fn cpu_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
                     color: pal.text_dim,
                     fill: false,
                     dashed: true,
-                    label: "Kernel",
+                    label: tr("Kernel"),
                 });
             }
             let g = Graph {
@@ -496,12 +501,12 @@ fn cpu_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
                 format: &fmt,
                 grid: true,
             };
-            graph_block(ui, &pal, "% Utilization", "100%", height, &g);
+            graph_block(ui, &pal, tr("% Utilization"), "100%", height, &g);
         }
         CpuGraphMode::Logical => {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("% Utilization per logical processor")
+                    RichText::new(tr("% Utilization per logical processor"))
                         .color(pal.text_dim)
                         .size(12.5),
                 );
@@ -551,7 +556,7 @@ fn cpu_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
                                 color: pal.text_dim,
                                 fill: false,
                                 dashed: true,
-                                label: "Kernel",
+                                label: tr("Kernel"),
                             });
                         }
                         Graph {
@@ -571,7 +576,10 @@ fn cpu_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
         legend(
             ui,
             &pal,
-            &[("Total", pal.cpu, false), ("Kernel", pal.text_dim, true)],
+            &[
+                (tr("Total"), pal.cpu, false),
+                (tr("Kernel"), pal.text_dim, true),
+            ],
         );
     }
 
@@ -582,8 +590,8 @@ fn cpu_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
                 ui,
                 &pal,
                 &[
-                    ("Utilization", pct(cpu.usage)),
-                    ("Speed", format!("{:.2} GHz", cpu.speed_mhz / 1000.0)),
+                    (tr("Utilization"), pct(cpu.usage)),
+                    (tr("Speed"), format!("{:.2} GHz", cpu.speed_mhz / 1000.0)),
                 ],
             );
             ui.add_space(4.0);
@@ -591,13 +599,13 @@ fn cpu_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
                 ui,
                 &pal,
                 &[
-                    ("Processes", cpu.processes.to_string()),
-                    ("Threads", cpu.threads.to_string()),
-                    ("Handles", cpu.handles.to_string()),
+                    (tr("Processes"), cpu.processes.to_string()),
+                    (tr("Threads"), cpu.threads.to_string()),
+                    (tr("Handles"), cpu.handles.to_string()),
                 ],
             );
             ui.add_space(4.0);
-            stats_row(ui, &pal, &[("Up time", fmt_uptime(cpu.uptime_secs))]);
+            stats_row(ui, &pal, &[(tr("Up time"), fmt_uptime(cpu.uptime_secs))]);
         });
         ui.add_space(36.0);
         let cache = |b: u64| {
@@ -615,27 +623,27 @@ fn cpu_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
             "cpu-facts",
             &[
                 (
-                    "Base speed",
+                    tr("Base speed"),
                     if cpu.base_mhz > 0.0 {
                         format!("{:.2} GHz", cpu.base_mhz / 1000.0)
                     } else {
                         String::new()
                     },
                 ),
-                ("Sockets", cpu.sockets.to_string()),
-                ("Cores", cpu.cores.to_string()),
-                ("Logical processors", cpu.logical.to_string()),
+                (tr("Sockets"), cpu.sockets.to_string()),
+                (tr("Cores"), cpu.cores.to_string()),
+                (tr("Logical processors"), cpu.logical.to_string()),
                 (
-                    "Virtualization",
+                    tr("Virtualization"),
                     match cpu.virtualization {
-                        Some(true) => "Enabled".into(),
-                        Some(false) => "Disabled".into(),
+                        Some(true) => tr("Enabled").into(),
+                        Some(false) => tr("Disabled").into(),
                         None => String::new(),
                     },
                 ),
-                ("L1 cache", cache(cpu.l1_bytes)),
-                ("L2 cache", cache(cpu.l2_bytes)),
-                ("L3 cache", cache(cpu.l3_bytes)),
+                (tr("L1 cache"), cache(cpu.l1_bytes)),
+                (tr("L2 cache"), cache(cpu.l2_bytes)),
+                (tr("L3 cache"), cache(cpu.l3_bytes)),
             ],
         );
     });
@@ -645,7 +653,7 @@ fn memory_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
     let pal = env.pal;
     let m = &env.snap.perf.mem;
     let gb = |b: u64| format!("{:.1} GB", b as f64 / 1073741824.0);
-    title(ui, &pal, "Memory", &gb(m.total));
+    title(ui, &pal, tr("Memory"), &gb(m.total));
 
     let total = m.total.max(1) as f32;
     let fmt = move |v: f32| format!("{:.1} GB ({v:.0}%)", v / 100.0 * total / 1073741824.0);
@@ -662,25 +670,25 @@ fn memory_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
         format: &fmt,
         grid: true,
     };
-    graph_block(ui, &pal, "Memory usage", &gb(m.total), height, &g);
+    graph_block(ui, &pal, tr("Memory usage"), &gb(m.total), height, &g);
 
     // Composition: a single bar split into what the memory is used for.
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Memory composition")
+        RichText::new(tr("Memory composition"))
             .color(pal.text_dim)
             .size(12.5),
     );
     let segments: Vec<(&str, u64, Color32)> = match m.lists {
         Some(l) => vec![
-            ("In use", m.in_use(), pal.memory),
-            ("Modified", l.modified, pal.memory.gamma_multiply(0.6)),
-            ("Standby", l.standby, pal.memory.gamma_multiply(0.3)),
-            ("Free", l.free, pal.grid),
+            (tr("In use"), m.in_use(), pal.memory),
+            (tr("Modified"), l.modified, pal.memory.gamma_multiply(0.6)),
+            (tr("Standby"), l.standby, pal.memory.gamma_multiply(0.3)),
+            (tr("Free"), l.free, pal.grid),
         ],
         None => vec![
-            ("In use", m.in_use(), pal.memory),
-            ("Available", m.available, pal.grid),
+            (tr("In use"), m.in_use(), pal.memory),
+            (tr("Available"), m.available, pal.grid),
         ],
     };
     let sum: u64 = segments.iter().map(|s| s.1).sum::<u64>().max(1);
@@ -721,10 +729,9 @@ fn memory_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             let in_use = if m.compressed > 0 {
-                format!(
-                    "{} ({} compressed)",
-                    gb(m.in_use()),
-                    fmt_bytes(m.compressed)
+                trf(
+                    "{0} ({1} compressed)",
+                    &[&(gb(m.in_use())), &(fmt_bytes(m.compressed))],
                 )
             } else {
                 gb(m.in_use())
@@ -732,7 +739,7 @@ fn memory_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
             stats_row(
                 ui,
                 &pal,
-                &[("In use", in_use), ("Available", gb(m.available))],
+                &[(tr("In use"), in_use), (tr("Available"), gb(m.available))],
             );
             ui.add_space(4.0);
             stats_row(
@@ -740,14 +747,14 @@ fn memory_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
                 &pal,
                 &[
                     (
-                        "Committed",
+                        tr("Committed"),
                         format!(
                             "{}/{}",
                             gb(m.committed).trim_end_matches(" GB"),
                             gb(m.commit_limit)
                         ),
                     ),
-                    ("Cached", gb(m.cached)),
+                    (tr("Cached"), gb(m.cached)),
                 ],
             );
             ui.add_space(4.0);
@@ -755,8 +762,8 @@ fn memory_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
                 ui,
                 &pal,
                 &[
-                    ("Paged pool", fmt_bytes(m.paged_pool)),
-                    ("Non-paged pool", fmt_bytes(m.nonpaged_pool)),
+                    (tr("Paged pool"), fmt_bytes(m.paged_pool)),
+                    (tr("Non-paged pool"), fmt_bytes(m.nonpaged_pool)),
                 ],
             );
         });
@@ -767,7 +774,7 @@ fn memory_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
             "mem-facts",
             &[
                 (
-                    "Speed",
+                    tr("Speed"),
                     if m.speed_mhz > 0 {
                         format!("{} MHz", m.speed_mhz)
                     } else {
@@ -775,16 +782,16 @@ fn memory_panel(ui: &mut Ui, env: &mut Env, graph_h: f32) {
                     },
                 ),
                 (
-                    "Slots used",
+                    tr("Slots used"),
                     if m.slots_total > 0 {
                         format!("{} of {}", m.slots_used, m.slots_total)
                     } else {
                         String::new()
                     },
                 ),
-                ("Form factor", m.form_factor.clone()),
+                (tr("Form factor"), m.form_factor.clone()),
                 (
-                    "Hardware reserved",
+                    tr("Hardware reserved"),
                     if m.hw_reserved > 0 {
                         fmt_bytes(m.hw_reserved)
                     } else {
@@ -813,7 +820,7 @@ fn disk_panel(ui: &mut Ui, pal: &Palette, d: &DiskInfo, graph_h: f32) {
             format: &fmt_pct,
             grid: true,
         };
-        graph_block(ui, pal, "Active time", "100%", height, &g);
+        graph_block(ui, pal, tr("Active time"), "100%", height, &g);
 
         ui.add_space(4.0);
         let fmt_r = |v: f32| fmt_rate(v as f64);
@@ -824,14 +831,14 @@ fn disk_panel(ui: &mut Ui, pal: &Palette, d: &DiskInfo, graph_h: f32) {
                     color: pal.disk,
                     fill: true,
                     dashed: false,
-                    label: "Read",
+                    label: tr("Read"),
                 },
                 Series {
                     data: &d.hist_write,
                     color: pal.disk,
                     fill: false,
                     dashed: true,
-                    label: "Write",
+                    label: tr("Write"),
                 },
             ],
             max: None,
@@ -843,16 +850,16 @@ fn disk_panel(ui: &mut Ui, pal: &Palette, d: &DiskInfo, graph_h: f32) {
             max: Some(g.scale_max(102_400.0)),
             ..g
         };
-        graph_block(ui, pal, "Disk transfer rate", &top, 96.0, &g);
+        graph_block(ui, pal, tr("Disk transfer rate"), &top, 96.0, &g);
         legend(
             ui,
             pal,
-            &[("Read", pal.disk, false), ("Write", pal.disk, true)],
+            &[(tr("Read"), pal.disk, false), (tr("Write"), pal.disk, true)],
         );
     } else {
         ui.add_space(10.0);
         ui.label(
-            RichText::new("Activity counters are not available for this device.")
+            RichText::new(tr("Activity counters are not available for this device."))
                 .color(pal.text_dim),
         );
     }
@@ -865,8 +872,11 @@ fn disk_panel(ui: &mut Ui, pal: &Palette, d: &DiskInfo, graph_h: f32) {
                     ui,
                     pal,
                     &[
-                        ("Active time", format!("{:.0}%", d.active_pct)),
-                        ("Average response time", format!("{:.1} ms", d.response_ms)),
+                        (tr("Active time"), format!("{:.0}%", d.active_pct)),
+                        (
+                            tr("Average response time"),
+                            format!("{:.1} ms", d.response_ms),
+                        ),
                     ],
                 );
                 ui.add_space(4.0);
@@ -874,8 +884,8 @@ fn disk_panel(ui: &mut Ui, pal: &Palette, d: &DiskInfo, graph_h: f32) {
                     ui,
                     pal,
                     &[
-                        ("Read speed", fmt_rate(d.read_bps)),
-                        ("Write speed", fmt_rate(d.write_bps)),
+                        (tr("Read speed"), fmt_rate(d.read_bps)),
+                        (tr("Write speed"), fmt_rate(d.write_bps)),
                     ],
                 );
             });
@@ -883,7 +893,7 @@ fn disk_panel(ui: &mut Ui, pal: &Palette, d: &DiskInfo, graph_h: f32) {
         }
         let yes_no = |b: bool| {
             if b {
-                "Yes".to_string()
+                tr("Yes").to_string()
             } else {
                 "No".to_string()
             }
@@ -893,25 +903,25 @@ fn disk_panel(ui: &mut Ui, pal: &Palette, d: &DiskInfo, graph_h: f32) {
             pal,
             "disk-facts",
             &[
-                ("Capacity", fmt_bytes(d.capacity)),
+                (tr("Capacity"), fmt_bytes(d.capacity)),
                 (
-                    "Formatted",
+                    tr("Formatted"),
                     if d.formatted > 0 {
                         fmt_bytes(d.formatted)
                     } else {
                         String::new()
                     },
                 ),
-                ("System disk", yes_no(d.system_disk)),
-                ("Page file", yes_no(d.page_file)),
-                ("Type", d.kind.clone()),
+                (tr("System disk"), yes_no(d.system_disk)),
+                (tr("Page file"), yes_no(d.page_file)),
+                (tr("Type"), tr(&d.kind).to_string()),
             ],
         );
     });
 }
 
 fn net_panel(ui: &mut Ui, pal: &Palette, n: &NetInfo, graph_h: f32) {
-    title(ui, pal, &n.kind, &n.adapter);
+    title(ui, pal, tr(&n.kind), &n.adapter);
     let fmt = |v: f32| fmt_bits(v as f64);
     let height = graph_h;
     let g = Graph {
@@ -921,14 +931,14 @@ fn net_panel(ui: &mut Ui, pal: &Palette, n: &NetInfo, graph_h: f32) {
                 color: pal.network,
                 fill: true,
                 dashed: false,
-                label: "Receive",
+                label: tr("Receive"),
             },
             Series {
                 data: &n.hist_send,
                 color: pal.network,
                 fill: false,
                 dashed: true,
-                label: "Send",
+                label: tr("Send"),
             },
         ],
         max: None,
@@ -940,11 +950,14 @@ fn net_panel(ui: &mut Ui, pal: &Palette, n: &NetInfo, graph_h: f32) {
         max: Some(max),
         ..g
     };
-    graph_block(ui, pal, "Throughput", &fmt_bits(max as f64), height, &g);
+    graph_block(ui, pal, tr("Throughput"), &fmt_bits(max as f64), height, &g);
     legend(
         ui,
         pal,
-        &[("Receive", pal.network, false), ("Send", pal.network, true)],
+        &[
+            (tr("Receive"), pal.network, false),
+            (tr("Send"), pal.network, true),
+        ],
     );
 
     ui.add_space(8.0);
@@ -954,8 +967,8 @@ fn net_panel(ui: &mut Ui, pal: &Palette, n: &NetInfo, graph_h: f32) {
                 ui,
                 pal,
                 &[
-                    ("Send", fmt_bits(n.send_bps)),
-                    ("Receive", fmt_bits(n.recv_bps)),
+                    (tr("Send"), fmt_bits(n.send_bps)),
+                    (tr("Receive"), fmt_bits(n.recv_bps)),
                 ],
             );
             ui.add_space(4.0);
@@ -963,8 +976,8 @@ fn net_panel(ui: &mut Ui, pal: &Palette, n: &NetInfo, graph_h: f32) {
                 ui,
                 pal,
                 &[
-                    ("Sent", fmt_bytes(n.total_sent)),
-                    ("Received", fmt_bytes(n.total_recv)),
+                    (tr("Sent"), fmt_bytes(n.total_sent)),
+                    (tr("Received"), fmt_bytes(n.total_recv)),
                 ],
             );
         });
@@ -974,19 +987,19 @@ fn net_panel(ui: &mut Ui, pal: &Palette, n: &NetInfo, graph_h: f32) {
             pal,
             "net-facts",
             &[
-                ("Adapter name", n.alias.clone()),
-                ("Connection type", n.kind.clone()),
+                (tr("Adapter name"), n.alias.clone()),
+                (tr("Connection type"), tr(&n.kind).to_string()),
                 (
-                    "Link speed",
+                    tr("Link speed"),
                     if n.link_bps > 0 {
                         fmt_bits(n.link_bps as f64)
                     } else {
                         String::new()
                     },
                 ),
-                ("DNS suffix", n.dns_suffix.clone()),
-                ("IPv4 address", n.ipv4.join(", ")),
-                ("IPv6 address", n.ipv6.join(", ")),
+                (tr("DNS suffix"), n.dns_suffix.clone()),
+                (tr("IPv4 address"), n.ipv4.join(", ")),
+                (tr("IPv6 address"), n.ipv6.join(", ")),
             ],
         );
     });
@@ -1045,8 +1058,10 @@ fn gpu_panel(ui: &mut Ui, pal: &Palette, g: &GpuInfo, graph_h: f32) {
     } else {
         ui.add_space(10.0);
         ui.label(
-            RichText::new("Utilization counters are not available for this adapter.")
-                .color(pal.text_dim),
+            RichText::new(tr(
+                "Utilization counters are not available for this adapter.",
+            ))
+            .color(pal.text_dim),
         );
     }
 
@@ -1079,7 +1094,7 @@ fn gpu_panel(ui: &mut Ui, pal: &Palette, g: &GpuInfo, graph_h: f32) {
         graph_block(
             ui,
             pal,
-            "Dedicated GPU memory usage",
+            tr("Dedicated GPU memory usage"),
             &fmt_bytes(g.dedicated_total),
             64.0,
             &graph,
@@ -1101,7 +1116,7 @@ fn gpu_panel(ui: &mut Ui, pal: &Palette, g: &GpuInfo, graph_h: f32) {
         graph_block(
             ui,
             pal,
-            "Shared GPU memory usage",
+            tr("Shared GPU memory usage"),
             &fmt_bytes(g.shared_total),
             64.0,
             &graph,
@@ -1116,7 +1131,7 @@ fn gpu_panel(ui: &mut Ui, pal: &Palette, g: &GpuInfo, graph_h: f32) {
                 pal,
                 &[
                     (
-                        "Utilization",
+                        tr("Utilization"),
                         if g.has_counters {
                             format!("{:.0}%", g.usage)
                         } else {
@@ -1124,7 +1139,7 @@ fn gpu_panel(ui: &mut Ui, pal: &Palette, g: &GpuInfo, graph_h: f32) {
                         },
                     ),
                     (
-                        "Dedicated GPU memory",
+                        tr("Dedicated GPU memory"),
                         format!(
                             "{}/{}",
                             fmt_bytes(g.dedicated_used),
@@ -1139,7 +1154,7 @@ fn gpu_panel(ui: &mut Ui, pal: &Palette, g: &GpuInfo, graph_h: f32) {
                 pal,
                 &[
                     (
-                        "GPU memory",
+                        tr("GPU memory"),
                         format!(
                             "{}/{}",
                             fmt_bytes(g.dedicated_used + g.shared_used),
@@ -1147,7 +1162,7 @@ fn gpu_panel(ui: &mut Ui, pal: &Palette, g: &GpuInfo, graph_h: f32) {
                         ),
                     ),
                     (
-                        "Shared GPU memory",
+                        tr("Shared GPU memory"),
                         format!("{}/{}", fmt_bytes(g.shared_used), fmt_bytes(g.shared_total)),
                     ),
                 ],
@@ -1159,8 +1174,8 @@ fn gpu_panel(ui: &mut Ui, pal: &Palette, g: &GpuInfo, graph_h: f32) {
             pal,
             "gpu-facts",
             &[
-                ("Driver version", g.driver_version.clone()),
-                ("Driver date", g.driver_date.clone()),
+                (tr("Driver version"), g.driver_version.clone()),
+                (tr("Driver date"), g.driver_date.clone()),
             ],
         );
     });

@@ -221,7 +221,7 @@ fn wait_for(svc: &ScHandle, wanted: u32, timeout: Duration) -> Result<(), String
             return Ok(());
         }
         if start.elapsed() > timeout {
-            return Err("The service did not respond in a timely fashion.".into());
+            return Err(crate::i18n::tr("The service did not respond in a timely fashion.").into());
         }
         std::thread::sleep(Duration::from_millis(200));
     }

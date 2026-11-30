@@ -58,6 +58,10 @@ pub enum Action {
     ClearFilter,
     ShowShortcuts,
     DismissWelcome,
+    /// Show the first-run card again (and go to the page it lives on).
+    ShowWelcome,
+    /// "Not now" on the reminder to use this as the Task Manager.
+    DismissTakeoverPrompt,
     SetAutostart(bool),
     Install,
     Uninstall,
@@ -240,11 +244,14 @@ pub fn nothing_matches(ui: &mut eframe::egui::Ui, env: &mut Env) {
     ui.add_space(28.0);
     ui.vertical_centered(|ui| {
         ui.label(
-            eframe::egui::RichText::new(format!("Nothing matches \u{201c}{}\u{201d}.", env.search))
-                .color(env.pal.text_dim),
+            eframe::egui::RichText::new(crate::i18n::trf(
+                "Nothing matches \u{201c}{0}\u{201d}.",
+                &[&env.search],
+            ))
+            .color(env.pal.text_dim),
         );
         ui.add_space(4.0);
-        if ui.button("Clear filter").clicked() {
+        if ui.button(crate::i18n::tr("Clear filter")).clicked() {
             env.actions.push(Action::ClearFilter);
         }
     });

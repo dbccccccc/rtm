@@ -2,6 +2,7 @@
 //! execution of everything the pages ask for.
 
 use crate::collector::{self, Shared};
+use crate::i18n::{tr, trf};
 use crate::model::{ProcKind, Snapshot};
 use crate::settings::{Settings, Tab, TrayStyle, UpdateSpeed};
 use crate::sys::{self, process, services, shell, startup, users};
@@ -95,6 +96,9 @@ pub struct App {
     start_hidden: bool,
     /// A real exit was requested (as opposed to closing the window to the tray).
     quitting: bool,
+    /// The welcome card was dealt with in an earlier session, so a single reminder to use
+    /// this as the Task Manager may be shown (never in the session that showed the card).
+    remind_takeover: bool,
     /// Fonts for Chinese / Japanese / Korean text are loaded the first time such text shows up.
     cjk_loaded: u8,
     cjk_checked: u64,
@@ -159,8 +163,9 @@ pub fn run(opts: Options) {
     );
     if let Err(e) = result {
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-        let text = sys::util::wide(&format!(
-            "Rust Task Manager could not start its window.\n\n{e}"
+        let text = sys::util::wide(&trf(
+            "Rust Task Manager could not start its window.\n\n{0}",
+            &[&e],
         ));
         let title = sys::util::wide(shell::WINDOW_TITLE);
         unsafe {
@@ -183,7 +188,14 @@ impl App {
         start_hidden: bool,
     ) -> Self {
         let ctx = &cc.egui_ctx;
-        theme::install_fonts(ctx, 0);
+        // A Chinese or Japanese interface needs its font from the first frame; an English one
+        // loads it only when such text turns up in a process or window name.
+        let ui_scripts = if crate::i18n::lang() == crate::i18n::Lang::En {
+            0
+        } else {
+            theme::SCRIPT_HAN_KANA
+        };
+        theme::install_fonts(ctx, ui_scripts);
         theme::apply(ctx, theme_override.unwrap_or(settings.theme));
 
         // The tray and a second instance need our window handle to show / hide the window.
@@ -243,7 +255,8 @@ impl App {
             tray_rx,
             start_hidden,
             quitting: false,
-            cjk_loaded: 0,
+            remind_takeover: settings.welcome_seen,
+            cjk_loaded: ui_scripts,
             cjk_checked: 0,
             settings,
         }
@@ -260,10 +273,22 @@ impl App {
         }
     }
 
+    /// Ctrl+Shift+Esc was just given to us (`true`) or back to Windows Task Manager.
+    fn takeover_changed(&mut self, ours: bool) {
+        self.toast(
+            if ours {
+                tr("Ctrl+Shift+Esc now opens Rust Task Manager.")
+            } else {
+                tr("Windows Task Manager has been restored.")
+            },
+            false,
+        );
+    }
+
     fn report(&mut self, what: &str, result: Result<(), String>) {
         if let Err(e) = result {
             let hint = if !self.elevated && (e.contains("denied") || e.contains("Access")) {
-                " Restarting as administrator may help."
+                tr(" Restarting as administrator may help.")
             } else {
                 ""
             };
@@ -286,6 +311,18 @@ impl App {
     }
 
     fn apply_settings(&mut self, ctx: &egui::Context) {
+        let language_before = crate::i18n::lang();
+        crate::i18n::set_language(self.settings.language);
+        if crate::i18n::lang() != language_before {
+            if crate::i18n::lang() != crate::i18n::Lang::En {
+                self.cjk_loaded |= theme::SCRIPT_HAN_KANA;
+            }
+            // Also when going back to English: the font decides regional character shapes.
+            theme::install_fonts(ctx, self.cjk_loaded);
+            // Text that was put together for the previous language.
+            self.vitals.0 = u64::MAX;
+            self.procs.invalidate();
+        }
         theme::apply(ctx, self.settings.theme);
         self.shared.set_speed(
             self.settings.update_speed.interval_ms(),
@@ -325,9 +362,12 @@ impl App {
             let hint = if self.elevated {
                 ""
             } else {
-                " Restarting as administrator may help."
+                tr(" Restarting as administrator may help.")
             };
-            self.toast(format!("Could not end {}.{hint}", failed.join("; ")), true);
+            self.toast(
+                trf("Could not end {0}.{1}", &[&(failed.join("; ")), &hint]),
+                true,
+            );
         }
         self.shared.refresh_now();
     }
@@ -360,7 +400,7 @@ impl App {
                 }
                 Action::SetPriority(pid, pr) => {
                     let r = process::set_priority(pid, pr);
-                    self.report("Could not change the priority", r);
+                    self.report(tr("Could not change the priority"), r);
                     self.shared.refresh_now();
                 }
                 Action::AffinityDialog(pid, name) => match process::get_affinity(pid) {
@@ -372,45 +412,50 @@ impl App {
                             system: a.system,
                         })
                     }
-                    Err(e) => self.report("Could not read the processor affinity", Err(e)),
+                    Err(e) => self.report(tr("Could not read the processor affinity"), Err(e)),
                 },
                 Action::Efficiency { pids, on } => {
                     for (pid, name) in pids {
                         let r = process::set_efficiency(pid, on);
-                        self.report(&format!("Could not change efficiency mode for {name}"), r);
+                        self.report(
+                            &trf("Could not change efficiency mode for {0}", &[&name]),
+                            r,
+                        );
                     }
                     self.shared.refresh_now();
                 }
                 Action::Suspend(pid) => {
                     let r = process::suspend(pid);
-                    self.report("Could not suspend the process", r);
+                    self.report(tr("Could not suspend the process"), r);
                     self.shared.refresh_now();
                 }
                 Action::Resume(pid) => {
                     let r = process::resume(pid);
-                    self.report("Could not resume the process", r);
+                    self.report(tr("Could not resume the process"), r);
                     self.shared.refresh_now();
                 }
                 Action::Dump(pid, name) => {
-                    self.toast(format!("Writing a memory dump of {name}\u{2026}"), false);
+                    self.toast(trf("Writing a memory dump of {0}\u{2026}", &[&name]), false);
                     self.job(ctx, move || {
                         process::create_dump(pid, &name)
-                            .map(|path| format!("Memory dump written to {path}"))
-                            .map_err(|e| format!("Could not write the memory dump of {name}: {e}"))
+                            .map(|path| trf("Memory dump written to {0}", &[&path]))
+                            .map_err(|e| {
+                                trf("Could not write the memory dump of {0}: {1}", &[&name, &e])
+                            })
                     });
                 }
                 Action::SwitchTo(hwnd) => sys::windows::switch_to(hwnd),
                 Action::OpenLocation(path) => {
                     let r = shell::open_file_location(&path);
-                    self.report("Could not open the file location", r);
+                    self.report(tr("Could not open the file location"), r);
                 }
                 Action::Properties(path) => {
                     let r = shell::show_properties(&path);
-                    self.report("Could not show the properties", r);
+                    self.report(tr("Could not show the properties"), r);
                 }
                 Action::SearchOnline(q) => {
                     let r = shell::search_online(&q);
-                    self.report("Could not open the browser", r);
+                    self.report(tr("Could not open the browser"), r);
                 }
                 Action::Copy(text) => ctx.copy_text(text),
                 Action::GoToDetails(key) => {
@@ -431,39 +476,39 @@ impl App {
                 }
                 Action::ServiceStart(name) => self.job(ctx, move || {
                     services::start(&name)
-                        .map(|_| format!("Started {name}"))
-                        .map_err(|e| format!("Could not start {name}: {e}"))
+                        .map(|_| trf("Started {0}", &[&name]))
+                        .map_err(|e| trf("Could not start {0}: {1}", &[&name, &e]))
                 }),
                 Action::ServiceStop(name) => self.job(ctx, move || {
                     services::stop(&name)
-                        .map(|_| format!("Stopped {name}"))
-                        .map_err(|e| format!("Could not stop {name}: {e}"))
+                        .map(|_| trf("Stopped {0}", &[&name]))
+                        .map_err(|e| trf("Could not stop {0}: {1}", &[&name, &e]))
                 }),
                 Action::ServiceRestart(name) => self.job(ctx, move || {
                     services::restart(&name)
-                        .map(|_| format!("Restarted {name}"))
-                        .map_err(|e| format!("Could not restart {name}: {e}"))
+                        .map(|_| trf("Restarted {0}", &[&name]))
+                        .map_err(|e| trf("Could not restart {0}: {1}", &[&name, &e]))
                 }),
                 Action::OpenServicesConsole => {
                     let r = shell::run_task("services.msc", false);
-                    self.report("Could not open Services", r);
+                    self.report(tr("Could not open Services"), r);
                 }
                 Action::StartupSet(item, enabled) => {
                     if !item.key.is_empty() {
                         match startup::set_enabled(&item, enabled) {
                             Ok(()) => {}
                             Err(e) if item.source.needs_admin() && !self.elevated => self.toast(
-                                format!("{} starts for all users, so changing it needs administrator rights ({e}).", item.name),
+                                trf("{0} starts for all users, so changing it needs administrator rights ({1}).", &[&item.name, &e]),
                                 true,
                             ),
-                            Err(e) => self.toast(format!("Could not change {}: {e}", item.name), true),
+                            Err(e) => self.toast(trf("Could not change {0}: {1}", &[&item.name, &e]), true),
                         }
                     }
                     self.shared.reload_startup();
                 }
                 Action::Disconnect(session) => {
                     let r = users::disconnect(session);
-                    self.report("Could not disconnect the session", r);
+                    self.report(tr("Could not disconnect the session"), r);
                     self.shared.refresh_lists();
                 }
                 Action::SignOff(session, user) => {
@@ -492,25 +537,37 @@ impl App {
                 Action::ClearHistory => self.shared.clear_history(),
                 Action::SettingsChanged => self.apply_settings(ctx),
                 Action::ReplaceTaskManager(on) => {
-                    match shell::set_replace_task_manager(on) {
-                        Ok(()) => self.toast(
-                            if on {
-                                "Ctrl+Shift+Esc now opens Rust Task Manager."
-                            } else {
-                                "Windows Task Manager has been restored."
-                            },
-                            false,
-                        ),
-                        Err(e) => self.toast(
-                            format!("Could not change the Task Manager registration: {e}"),
+                    let result = if self.elevated {
+                        shell::set_replace_task_manager(on).map(|()| self.takeover_changed(on))
+                    } else {
+                        // The one registry value involved needs administrator rights. A short
+                        // elevated helper changes it (Windows asks for permission), so this
+                        // window does not have to be restarted as administrator.
+                        std::env::current_exe()
+                            .map_err(|e| e.to_string())
+                            .and_then(|exe| {
+                                let mode = if on {
+                                    "--taskmgr=use"
+                                } else {
+                                    "--taskmgr=restore"
+                                };
+                                shell::execute(&exe.to_string_lossy(), mode, Some("runas"), 0)
+                            })
+                            .map(|()| self.settings_page.expect(on))
+                    };
+                    if let Err(e) = result {
+                        self.toast(
+                            trf("Could not change the Task Manager registration: {0}", &[&e]),
                             true,
-                        ),
+                        );
                     }
                     self.settings_page.invalidate();
                 }
                 Action::RestartElevated => match shell::restart_elevated() {
                     Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    Err(e) => self.toast(format!("Could not restart as administrator: {e}"), true),
+                    Err(e) => {
+                        self.toast(trf("Could not restart as administrator: {0}", &[&e]), true)
+                    }
                 },
                 Action::RefreshNow => self.shared.refresh_now(),
                 Action::ClearFilter => self.search.clear(),
@@ -519,9 +576,18 @@ impl App {
                     self.settings.welcome_seen = true;
                     self.settings.save();
                 }
+                Action::ShowWelcome => {
+                    self.settings.welcome_seen = false;
+                    self.settings.save();
+                    self.tab = Tab::Processes;
+                }
+                Action::DismissTakeoverPrompt => {
+                    self.settings.takeover_prompt_dismissed = true;
+                    self.settings.save();
+                }
                 Action::SetAutostart(on) => {
                     let r = shell::set_autostart(on);
-                    self.report("Could not change \"Start with Windows\"", r);
+                    self.report(tr("Could not change \"Start with Windows\""), r);
                     self.settings_page.invalidate();
                 }
                 Action::Install => {
@@ -535,7 +601,7 @@ impl App {
                             self.quitting = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        Err(e) => self.toast(format!("Setup was not started: {e}"), true),
+                        Err(e) => self.toast(trf("Setup was not started: {0}", &[&e]), true),
                     }
                 }
                 Action::Uninstall => {
@@ -545,7 +611,7 @@ impl App {
                             self.quitting = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        Err(e) => self.toast(format!("Uninstall was not started: {e}"), true),
+                        Err(e) => self.toast(trf("Uninstall was not started: {0}", &[&e]), true),
                     }
                 }
                 Action::Quit => {
@@ -578,9 +644,9 @@ impl App {
         );
         if resp
             .on_hover_text(if wide {
-                "Collapse navigation"
+                tr("Collapse navigation")
             } else {
-                "Expand navigation"
+                tr("Expand navigation")
             })
             .clicked()
         {
@@ -613,7 +679,7 @@ impl App {
                 ui.painter().text(
                     pos2(rect.left() + 44.0, rect.center().y),
                     Align2::LEFT_CENTER,
-                    tab.title(),
+                    tr(tab.title()),
                     FontId::proportional(13.5),
                     if selected { pal.text } else { color },
                 );
@@ -621,7 +687,7 @@ impl App {
             let resp = if wide {
                 resp
             } else {
-                resp.on_hover_text(tab.title())
+                resp.on_hover_text(tr(tab.title()))
             };
             if resp.clicked() {
                 *current = tab;
@@ -669,7 +735,7 @@ impl App {
                     );
                     paint_sparkline(p, spark, &v.hist, v.max, color, pal);
                     if resp
-                        .on_hover_text(format!("{}: {} (open in Performance)", v.label, v.value))
+                        .on_hover_text(trf("{0}: {1} (open in Performance)", &[&v.label, &v.value]))
                         .clicked()
                     {
                         actions.push(Action::ShowPerformance(v.sel));
@@ -705,23 +771,23 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
             let dim = |t: String| RichText::new(t).color(pal.text_dim).size(12.0);
-            ui.label(dim(format!("{} processes", snap.perf.cpu.processes.max(snap.procs.len() as u32))));
+            ui.label(dim(trf("{0} processes", &[&(snap.perf.cpu.processes.max(snap.procs.len() as u32))])));
             ui.label(dim(format!("CPU {:.0}%", snap.perf.cpu.usage)));
-            ui.label(dim(format!("Memory {:.0}%", snap.perf.mem.used_pct())));
-            ui.label(dim(format!("Refresh cost {:.1} ms", snap.timings.avg_ms)))
-                .on_hover_text("Average time one refresh of all data takes. Details are on the Settings page.");
+            ui.label(dim(trf("Memory {0}%", &[&format!("{:.0}", snap.perf.mem.used_pct())])));
+            ui.label(dim(trf("Refresh cost {0} ms", &[&format!("{:.1}", snap.timings.avg_ms)])))
+                .on_hover_text(tr("Average time one refresh of all data takes. Details are on the Settings page."));
             if self.settings.update_speed == UpdateSpeed::Paused {
-                ui.label(RichText::new("Updates paused").color(pal.serious).size(12.0));
-                if ui.small_button("Refresh now").clicked() {
+                ui.label(RichText::new(tr("Updates paused")).color(pal.serious).size(12.0));
+                if ui.small_button(tr("Refresh now")).clicked() {
                     actions.push(Action::RefreshNow);
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.elevated {
-                    ui.label(dim("Administrator".to_string()));
+                    ui.label(dim(tr("Administrator").to_string()));
                 } else if ui
-                    .add(egui::Button::new(RichText::new("Restart as administrator").size(12.0)).frame(false))
-                    .on_hover_text("Needed for per-process network use, ending protected processes and changing services.")
+                    .add(egui::Button::new(RichText::new(tr("Restart as administrator")).size(12.0)).frame(false))
+                    .on_hover_text(tr("Needed for per-process network use, ending protected processes and changing services."))
                     .clicked()
                 {
                     actions.push(Action::RestartElevated);
@@ -742,13 +808,13 @@ impl App {
             ui.set_width(430.0);
             match dialog {
                 Dialog::RunTask { command, admin, error, focus } => {
-                    ui.label(strong("Run new task", 17.0));
+                    ui.label(strong(tr("Run new task"), 17.0));
                     ui.add_space(4.0);
-                    ui.label("Type the name of a program, folder, document or Internet resource to open.");
+                    ui.label(tr("Type the name of a program, folder, document or Internet resource to open."));
                     ui.add_space(4.0);
                     let mut run = false;
                     ui.horizontal(|ui| {
-                        ui.label("Open:");
+                        ui.label(tr("Open:"));
                         let edit = ui.add(egui::TextEdit::singleline(command).desired_width(290.0));
                         if *focus {
                             edit.request_focus();
@@ -757,21 +823,21 @@ impl App {
                         if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             run = true;
                         }
-                        if ui.button("Browse\u{2026}").clicked()
+                        if ui.button(tr("Browse\u{2026}")).clicked()
                             && let Some(path) = shell::browse_for_program() {
                                 *command = if path.contains(' ') { format!("\"{path}\"") } else { path };
                             }
                     });
-                    ui.checkbox(admin, "Create this task with administrative privileges");
+                    ui.checkbox(admin, tr("Create this task with administrative privileges"));
                     if let Some(e) = error {
                         ui.colored_label(pal.critical, e.as_str());
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!command.trim().is_empty(), egui::Button::new("Run")).clicked() {
+                        if ui.add_enabled(!command.trim().is_empty(), egui::Button::new(tr("Run"))).clicked() {
                             run = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr("Cancel")).clicked() {
                             close = true;
                         }
                     });
@@ -783,30 +849,30 @@ impl App {
                     }
                 }
                 Dialog::ConfirmEnd { pids, tree, critical } => {
-                    let what = if pids.len() == 1 { pids[0].1.clone() } else { format!("{} processes", pids.len()) };
+                    let what = if pids.len() == 1 { pids[0].1.clone() } else { trf("{0} processes", &[&pids.len()]) };
                     if *critical {
-                        ui.label(strong(format!("End {what}? It is part of Windows."), 17.0));
+                        ui.label(strong(trf("End {0}? It is part of Windows.", &[&what]), 17.0));
                         ui.add_space(4.0);
                         ui.label(
-                            "Ending a Windows system process can freeze or restart this PC straight away. \
-                             Unsaved work in every open app would be lost.",
+                            tr("Ending a Windows system process can freeze or restart this PC straight away. \
+                             Unsaved work in every open app would be lost."),
                         );
                     } else {
-                        ui.label(strong(if *tree { format!("End the process tree of {what}?") } else { format!("End {what}?") }, 17.0));
+                        ui.label(strong(if *tree { trf("End the process tree of {0}?", &[&what]) } else { trf("End {0}?", &[&what]) }, 17.0));
                         ui.add_space(4.0);
                         ui.label(if *tree {
-                            "This process and every process it started will be closed. Unsaved data will be lost."
+                            tr("This process and every process it started will be closed. Unsaved data will be lost.")
                         } else {
-                            "Unsaved data in this program will be lost."
+                            tr("Unsaved data in this program will be lost.")
                         });
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         // The safe choice comes first.
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr("Cancel")).clicked() {
                             close = true;
                         }
-                        let label = if *critical { "End it anyway" } else if *tree { "End process tree" } else { "End process" };
+                        let label = if *critical { tr("End it anyway") } else if *tree { tr("End process tree") } else { tr("End process") };
                         if ui.button(label).clicked() {
                             let (pids, tree) = (pids.clone(), *tree);
                             let snap = snap.clone();
@@ -816,20 +882,20 @@ impl App {
                     });
                 }
                 Dialog::Shortcuts => {
-                    ui.label(strong("Keyboard shortcuts", 17.0));
+                    ui.label(strong(tr("Keyboard shortcuts"), 17.0));
                     ui.add_space(6.0);
                     egui::Grid::new("shortcuts").num_columns(2).spacing([28.0, 6.0]).show(ui, |ui| {
                         for (keys, what) in [
-                            ("Ctrl+1 \u{2026} Ctrl+7", "Open a page (Processes \u{2026} Services)"),
-                            ("Ctrl+F", "Filter the list"),
-                            ("Esc", "Clear the filter"),
-                            ("Delete", "End the selected task"),
-                            ("Ctrl+N", "Run new task"),
-                            ("F5", "Refresh now"),
-                            ("F1", "Show this list"),
-                            ("Ctrl+Q", "Quit completely (also leaves the tray)"),
-                            ("Right-click a row", "Everything you can do with it"),
-                            ("Hover a name", "What the program is and where it lives"),
+                            ("Ctrl+1 \u{2026} Ctrl+7", tr("Open a page (Processes \u{2026} Services)")),
+                            ("Ctrl+F", tr("Filter the list")),
+                            ("Esc", tr("Clear the filter")),
+                            ("Delete", tr("End the selected task")),
+                            ("Ctrl+N", tr("Run new task")),
+                            ("F5", tr("Refresh now")),
+                            ("F1", tr("Show this list")),
+                            ("Ctrl+Q", tr("Quit completely (also leaves the tray)")),
+                            (tr("Right-click a row"), tr("Everything you can do with it")),
+                            (tr("Hover a name"), tr("What the program is and where it lives")),
                         ] {
                             ui.label(strong(keys, 13.0));
                             ui.label(what);
@@ -837,17 +903,17 @@ impl App {
                         }
                     });
                     ui.add_space(8.0);
-                    if ui.button("Close").clicked() {
+                    if ui.button(tr("Close")).clicked() {
                         close = true;
                     }
                 }
                 Dialog::Affinity { pid, name, mask, system } => {
-                    ui.label(strong("Processor affinity", 17.0));
-                    ui.label(format!("Which processors may {name} ({pid}) run on?"));
+                    ui.label(strong(tr("Processor affinity"), 17.0));
+                    ui.label(trf("Which processors may {0} ({1}) run on?", &[&name, &pid]));
                     ui.add_space(4.0);
                     let all = *mask & *system == *system;
                     let mut all_box = all;
-                    if ui.checkbox(&mut all_box, "All processors").changed() {
+                    if ui.checkbox(&mut all_box, tr("All processors")).changed() {
                         *mask = if all_box { *system } else { *system & system.wrapping_neg() };
                     }
                     egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
@@ -879,53 +945,53 @@ impl App {
                             let (pid, mask) = (*pid, *mask);
                             after = Some(Box::new(move |app: &mut App| {
                                 let r = process::set_affinity(pid, mask);
-                                app.report("Could not set the processor affinity", r);
+                                app.report(tr("Could not set the processor affinity"), r);
                             }));
                             close = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr("Cancel")).clicked() {
                             close = true;
                         }
                     });
                 }
                 Dialog::SendMessage { session, user, title, text } => {
-                    ui.label(strong(format!("Send a message to {user}"), 17.0));
+                    ui.label(strong(trf("Send a message to {0}", &[&user]), 17.0));
                     ui.add_space(4.0);
-                    ui.label("Message title");
+                    ui.label(tr("Message title"));
                     ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY));
-                    ui.label("Message");
+                    ui.label(tr("Message"));
                     ui.add(egui::TextEdit::multiline(text).desired_rows(4).desired_width(f32::INFINITY));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!text.trim().is_empty(), egui::Button::new("Send")).clicked() {
+                        if ui.add_enabled(!text.trim().is_empty(), egui::Button::new(tr("Send"))).clicked() {
                             let (session, title, text) = (*session, title.clone(), text.clone());
                             after = Some(Box::new(move |app: &mut App| {
-                                let r = users::send_message(session, if title.is_empty() { "Message" } else { &title }, &text);
-                                app.report("Could not send the message", r);
+                                let r = users::send_message(session, if title.is_empty() { tr("Message") } else { &title }, &text);
+                                app.report(tr("Could not send the message"), r);
                             }));
                             close = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr("Cancel")).clicked() {
                             close = true;
                         }
                     });
                 }
                 Dialog::ConfirmSignOff { session, user } => {
-                    ui.label(strong(format!("Sign off {user}?"), 17.0));
+                    ui.label(strong(trf("Sign off {0}?", &[&user]), 17.0));
                     ui.add_space(4.0);
-                    ui.label("All of this user's programs will be closed. Unsaved data will be lost.");
+                    ui.label(tr("All of this user's programs will be closed. Unsaved data will be lost."));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Sign off").clicked() {
+                        if ui.button(tr("Sign off")).clicked() {
                             let session = *session;
                             after = Some(Box::new(move |app: &mut App| {
                                 let r = users::sign_off(session);
-                                app.report("Could not sign off the user", r);
+                                app.report(tr("Could not sign off the user"), r);
                                 app.shared.refresh_lists();
                             }));
                             close = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr("Cancel")).clicked() {
                             close = true;
                         }
                     });
@@ -968,7 +1034,7 @@ impl App {
                             ui.set_max_width(420.0);
                             ui.horizontal_wrapped(|ui| {
                                 if t.error {
-                                    ui.label(strong("Error", 13.0).color(pal.critical));
+                                    ui.label(strong(tr("Error"), 13.0).color(pal.critical));
                                 }
                                 ui.label(&t.text);
                             });
@@ -976,7 +1042,7 @@ impl App {
                         .response;
                     if resp
                         .interact(Sense::click())
-                        .on_hover_text("Click to dismiss")
+                        .on_hover_text(tr("Click to dismiss"))
                         .clicked()
                     {
                         dismiss = Some(i);
@@ -1054,8 +1120,10 @@ impl eframe::App for App {
                 self.settings.tray_hint_shown = true;
                 self.settings.save();
                 tray::balloon(
-                    "Still running here",
-                    "Rust Task Manager keeps its meter in the taskbar corner. Click it to reopen, right-click to exit.",
+                    tr("Still running here"),
+                    tr(
+                        "Rust Task Manager keeps its meter in the taskbar corner. Click it to reopen, right-click to exit.",
+                    ),
                 );
             }
         }
@@ -1064,6 +1132,16 @@ impl eframe::App for App {
                 TrayCommand::Open(Some(tab)) => self.tab = tab,
                 TrayCommand::Open(None) => {}
                 TrayCommand::RunTask => actions.push(Action::RunTaskDialog),
+            }
+        }
+        // A change handed to the elevated helper: report it once Windows shows it.
+        if self.settings_page.is_expecting() {
+            match self.settings_page.poll_expected() {
+                Some(Ok(ours)) => self.takeover_changed(ours),
+                Some(Err(())) => {
+                    self.toast(tr("The Task Manager registration was not changed."), true)
+                }
+                None => ctx.request_repaint_after(Duration::from_millis(500)),
             }
         }
         // Chinese, Japanese or Korean text on screen for the first time: load a font for it.
@@ -1183,12 +1261,12 @@ impl eframe::App for App {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(strong(self.tab.title(), 20.0).color(pal.text));
+                    ui.label(strong(tr(self.tab.title()), 20.0).color(pal.text));
                     ui.add_space(14.0);
                     if filterable {
                         let edit = ui.add(
                             egui::TextEdit::singleline(&mut self.search)
-                                .hint_text("Filter by name, publisher or PID")
+                                .hint_text(tr("Filter by name, publisher or PID"))
                                 .desired_width(250.0),
                         );
                         if self.focus_search {
@@ -1209,7 +1287,7 @@ impl eframe::App for App {
                         match self.tab {
                             Tab::Processes => self.procs.toolbar(ui, &mut env),
                             Tab::Performance => {
-                                if ui.button("Run new task").clicked() {
+                                if ui.button(tr("Run new task")).clicked() {
                                     env.actions.push(Action::RunTaskDialog);
                                 }
                             }
@@ -1251,14 +1329,29 @@ impl eframe::App for App {
                     ui.add_space(30.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("Reading system information\u{2026}").color(pal.text_dim),
+                            RichText::new(tr("Reading system information\u{2026}"))
+                                .color(pal.text_dim),
                         )
                     });
                     return;
                 }
-                if !env.settings.welcome_seen && self.tab == Tab::Processes {
-                    self.settings_page.refresh();
-                    welcome_card(ui, &pal, &self.settings_page, self.elevated, env.actions);
+                if !env.settings.welcome_seen {
+                    if self.tab == Tab::Processes {
+                        self.settings_page.welcome_card(ui, &pal, env.actions);
+                    }
+                } else if self.remind_takeover
+                    && !env.settings.takeover_prompt_dismissed
+                    && self.tab != Tab::Settings
+                {
+                    // Same inset as the page below it.
+                    let side = if self.tab == Tab::Performance { 16 } else { 6 };
+                    let inset = egui::Margin {
+                        left: side,
+                        right: 10,
+                        top: 2,
+                        bottom: 8,
+                    };
+                    self.settings_page.reminder(ui, &pal, env.actions, inset);
                 }
                 match self.tab {
                     Tab::Processes => {
@@ -1319,79 +1412,4 @@ impl eframe::App for App {
             let _ = h.join();
         }
     }
-}
-
-/// First-run card: the three things worth knowing, each with its one action.
-fn welcome_card(
-    ui: &mut Ui,
-    pal: &Palette,
-    state: &settings_page::State,
-    elevated: bool,
-    actions: &mut Vec<Action>,
-) {
-    let width = ui.available_width() - 16.0;
-    egui::Frame::new()
-        .fill(pal.surface_alt)
-        .stroke(Stroke::new(1.0, pal.border))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(16, 12))
-        .outer_margin(egui::Margin { left: 6, right: 10, top: 2, bottom: 8 })
-        .show(ui, |ui| {
-            // Never wider than the page: long sentences wrap instead of pushing the table aside.
-            ui.set_width((width - 32.0).max(200.0));
-            ui.horizontal(|ui| {
-                ui.label(strong("Welcome to Rust Task Manager", 16.0).color(pal.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Got it").clicked() {
-                        actions.push(Action::DismissWelcome);
-                    }
-                });
-            });
-            ui.add_space(2.0);
-            let dim = |t: &str| egui::Label::new(RichText::new(t).color(pal.text_dim)).wrap();
-            let row = |ui: &mut Ui, title: &str, body: &mut dyn FnMut(&mut Ui)| {
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(egui::vec2(132.0, 18.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                        ui.set_min_width(132.0);
-                        ui.label(strong(title, 13.5).color(pal.text));
-                    });
-                    ui.vertical(|ui| {
-                        ui.set_max_width(ui.available_width());
-                        body(ui);
-                    });
-                });
-                ui.add_space(2.0);
-            };
-
-            row(ui, "Meter by the clock", &mut |ui| {
-                ui.add(dim(
-                    "CPU, memory, GPU and disk are shown as a small icon at the end of the taskbar. If it is \
-                     tucked away, open the ^ overflow there and drag the icon onto the taskbar.",
-                ));
-            });
-            row(ui, "Always ready", &mut |ui| {
-                let mut on = state.autostart;
-                if ui.checkbox(&mut on, "Start with Windows").changed() {
-                    actions.push(Action::SetAutostart(on));
-                }
-                ui.add(dim("Closing the window keeps it running by the clock, so it reopens instantly."));
-            });
-            row(ui, "Ctrl+Shift+Esc", &mut |ui| {
-                if state.replacing {
-                    ui.add(dim("Already opens Rust Task Manager."));
-                } else if !state.installed {
-                    if ui.button("Install and use as my Task Manager").clicked() {
-                        actions.push(Action::Install);
-                    }
-                    ui.add(dim("Optional. Windows asks for permission first, and uninstalling restores everything."));
-                } else if elevated {
-                    if ui.button("Use Rust Task Manager").clicked() {
-                        actions.push(Action::ReplaceTaskManager(true));
-                    }
-                } else {
-                    ui.add(dim("Can be switched on in Settings."));
-                }
-            });
-            ui.add(dim("Press F1 at any time for keyboard shortcuts. These tips can be shown again from Settings."));
-        });
 }

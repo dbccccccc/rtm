@@ -2,6 +2,7 @@
 
 use super::widgets::{cell_text, status_label};
 use super::{Action, Env, ci_cmp, header_cell, matches, toggle_sort};
+use crate::i18n::{tr, trf};
 use crate::model::StartupItem;
 use eframe::egui::{self, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
@@ -50,19 +51,19 @@ impl State {
 
     pub fn toolbar(&mut self, ui: &mut Ui, env: &mut Env) {
         let sel = self.selected_item(env).cloned();
-        if ui.button("Refresh").clicked() {
+        if ui.button(tr("Refresh")).clicked() {
             env.actions.push(Action::StartupSet(placeholder(), true));
         }
         let enabled = sel.as_ref().map(|i| i.enabled);
         if ui
-            .add_enabled(enabled == Some(true), egui::Button::new("Disable"))
+            .add_enabled(enabled == Some(true), egui::Button::new(tr("Disable")))
             .clicked()
             && let Some(i) = sel.clone()
         {
             env.actions.push(Action::StartupSet(i, false));
         }
         if ui
-            .add_enabled(enabled == Some(false), egui::Button::new("Enable"))
+            .add_enabled(enabled == Some(false), egui::Button::new(tr("Enable")))
             .clicked()
             && let Some(i) = sel
         {
@@ -77,16 +78,16 @@ impl State {
             ui.add_space(6.0);
             if let Some(ms) = info.bios_time_ms {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Last BIOS time: {:.1} seconds",
-                        ms as f64 / 1000.0
+                    egui::RichText::new(trf(
+                        "Last BIOS time: {0} seconds",
+                        &[&format!("{:.1}", ms as f64 / 1000.0)],
                     ))
                     .color(pal.text_dim),
                 );
             }
             if !info.loaded {
                 ui.label(
-                    egui::RichText::new("Reading startup entries\u{2026}").color(pal.text_dim),
+                    egui::RichText::new(tr("Reading startup entries\u{2026}")).color(pal.text_dim),
                 );
             }
         });
@@ -126,7 +127,7 @@ impl State {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    egui::RichText::new("No programs are set to start with Windows.")
+                    egui::RichText::new(tr("No programs are set to start with Windows."))
                         .color(pal.text_dim),
                 );
             });
@@ -153,11 +154,11 @@ impl State {
             .min_scrolled_height(0.0)
             .header(28.0, |mut h| {
                 for (label, col) in [
-                    ("Name", Col::Name),
-                    ("Publisher", Col::Publisher),
-                    ("Status", Col::Status),
-                    ("Startup type", Col::Kind),
-                    ("Command line", Col::Command),
+                    (tr("Name"), Col::Name),
+                    (tr("Publisher"), Col::Publisher),
+                    (tr("Status"), Col::Status),
+                    (tr("Startup type"), Col::Kind),
+                    (tr("Command line"), Col::Command),
                 ] {
                     h.col(|ui| {
                         if header_cell(ui, &pal, label, None, false, sorted(col)) {
@@ -182,12 +183,12 @@ impl State {
                     row.col(|ui| cell_text(ui, &it.publisher, pal.text));
                     row.col(|ui| {
                         if it.enabled {
-                            status_label(ui, pal.good, "Enabled", pal.text);
+                            status_label(ui, pal.good, tr("Enabled"), pal.text);
                         } else {
-                            status_label(ui, pal.axis, "Disabled", pal.text_dim);
+                            status_label(ui, pal.axis, tr("Disabled"), pal.text_dim);
                         }
                     });
-                    row.col(|ui| cell_text(ui, it.source.label(), pal.text));
+                    row.col(|ui| cell_text(ui, tr(it.source.label()), pal.text));
                     row.col(|ui| {
                         ui.add(
                             egui::Label::new(egui::RichText::new(&it.command).color(pal.text_dim))
@@ -201,7 +202,11 @@ impl State {
                     }
                     resp.context_menu(|ui| {
                         if ui
-                            .button(if it.enabled { "Disable" } else { "Enable" })
+                            .button(if it.enabled {
+                                tr("Disable")
+                            } else {
+                                tr("Enable")
+                            })
                             .clicked()
                         {
                             env.actions
@@ -212,14 +217,14 @@ impl State {
                         if ui
                             .add_enabled(
                                 !it.target.is_empty(),
-                                egui::Button::new("Open file location"),
+                                egui::Button::new(tr("Open file location")),
                             )
                             .clicked()
                         {
                             env.actions.push(Action::OpenLocation(it.target.clone()));
                             ui.close();
                         }
-                        if ui.button("Search online").clicked() {
+                        if ui.button(tr("Search online")).clicked() {
                             env.actions.push(Action::SearchOnline(format!(
                                 "{} {}",
                                 it.name, it.publisher
@@ -227,13 +232,13 @@ impl State {
                             ui.close();
                         }
                         if ui
-                            .add_enabled(!it.target.is_empty(), egui::Button::new("Properties"))
+                            .add_enabled(!it.target.is_empty(), egui::Button::new(tr("Properties")))
                             .clicked()
                         {
                             env.actions.push(Action::Properties(it.target.clone()));
                             ui.close();
                         }
-                        if ui.button("Copy command line").clicked() {
+                        if ui.button(tr("Copy command line")).clicked() {
                             env.actions.push(Action::Copy(it.command.clone()));
                             ui.close();
                         }

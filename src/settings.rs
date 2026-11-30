@@ -111,8 +111,8 @@ impl TrayStyle {
     pub fn label(self) -> &'static str {
         match self {
             TrayStyle::Off => "Off",
-            TrayStyle::Meter => "One meter icon (CPU, memory, GPU, disk)",
-            TrayStyle::Graphs => "One graph icon per resource",
+            TrayStyle::Meter => "One icon",
+            TrayStyle::Graphs => "One icon per resource",
         }
     }
 }
@@ -127,6 +127,7 @@ pub enum CpuGraphMode {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
+    pub language: crate::i18n::Language,
     pub default_tab: Tab,
     pub update_speed: UpdateSpeed,
     pub theme: ThemePref,
@@ -148,11 +149,14 @@ pub struct Settings {
     pub welcome_seen: bool,
     /// The "still running here" notification is shown only once.
     pub tray_hint_shown: bool,
+    /// "Not now" on the reminder to use this as the Task Manager: never ask again.
+    pub takeover_prompt_dismissed: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: crate::i18n::Language::System,
             default_tab: Tab::Processes,
             update_speed: UpdateSpeed::Normal,
             theme: ThemePref::System,
@@ -168,6 +172,7 @@ impl Default for Settings {
             close_to_tray: true,
             welcome_seen: false,
             tray_hint_shown: false,
+            takeover_prompt_dismissed: false,
         }
     }
 }

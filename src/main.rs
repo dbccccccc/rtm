@@ -8,6 +8,8 @@ compile_error!(
 
 mod app;
 mod collector;
+mod i18n;
+mod i18n_table;
 mod install;
 mod model;
 mod settings;
@@ -16,18 +18,23 @@ mod sys;
 mod tray;
 mod ui;
 
+use crate::i18n::trf;
+
 /// If something goes wrong, leave a note behind instead of vanishing silently:
 /// `%APPDATA%\RustTaskManager\crash.log` plus a message box.
 fn install_crash_log() {
     std::panic::set_hook(Box::new(|info| {
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         let path = settings::data_dir().join("crash.log");
-        let text = format!(
-            "Rust Task Manager {} stopped because of an internal error.\n\n{info}\n",
-            env!("CARGO_PKG_VERSION")
+        let text = trf(
+            "Rust Task Manager {0} stopped because of an internal error.\n\n{1}\n",
+            &[&(env!("CARGO_PKG_VERSION")), &info],
         );
         let _ = std::fs::write(&path, &text);
-        let shown = sys::util::wide(&format!("{text}\nThis was saved to {}", path.display()));
+        let shown = sys::util::wide(&trf(
+            "{0}\nThis was saved to {1}",
+            &[&text, &path.display()],
+        ));
         let title = sys::util::wide(sys::shell::WINDOW_TITLE);
         unsafe {
             MessageBoxW(
@@ -42,6 +49,8 @@ fn install_crash_log() {
 
 fn main() {
     install_crash_log();
+    // Setup, messages and the window all speak the language chosen in Settings.
+    i18n::set_language(settings::Settings::load().language);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--dump") {
         dump();
@@ -52,6 +61,16 @@ fn main() {
     }
     if args.iter().any(|a| a == "--uninstall") {
         std::process::exit(install::uninstall(&args));
+    }
+    // `--taskmgr=use|restore`: started elevated by the window of a normal user to change the
+    // one registry value that decides what Ctrl+Shift+Esc opens. Nothing else happens here.
+    if let Some(mode) = args.iter().find_map(|a| a.strip_prefix("--taskmgr=")) {
+        let done = match mode {
+            "use" => sys::shell::set_replace_task_manager(true),
+            "restore" => sys::shell::set_replace_task_manager(false),
+            _ => Err(String::new()),
+        };
+        std::process::exit(if done.is_ok() { 0 } else { 1 });
     }
     // When registered as the Task Manager replacement, Windows passes the path of
     // taskmgr.exe (and its arguments) on our command line; those are simply ignored.

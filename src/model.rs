@@ -292,9 +292,9 @@ pub struct DiskInfo {
 impl DiskInfo {
     pub fn title(&self) -> String {
         if self.letters.is_empty() {
-            format!("Disk {}", self.index)
+            crate::i18n::trf("Disk {0}", &[&self.index])
         } else {
-            format!("Disk {} ({})", self.index, self.letters)
+            crate::i18n::trf("Disk {0} ({1})", &[&self.index, &self.letters])
         }
     }
 }

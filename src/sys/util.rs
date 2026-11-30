@@ -139,3 +139,50 @@ pub fn local_time_string(unix: i64) -> String {
         local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
     )
 }
+
+/// Map a file read-only into memory for the rest of the process's life.
+///
+/// Nothing is read up front: pages are loaded when they are first touched and stay shared with
+/// the system file cache instead of becoming private memory of ours.
+pub fn map_file(path: &std::path::Path) -> Option<&'static [u8]> {
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, GetFileSizeEx,
+        OPEN_EXISTING,
+    };
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+    };
+    use windows::core::PCWSTR;
+    let name = wide(&path.to_string_lossy());
+    unsafe {
+        let file = Handle(
+            CreateFileW(
+                PCWSTR(name.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .ok()?,
+        );
+        let mut size = 0i64;
+        GetFileSizeEx(file.0, &mut size).ok()?;
+        if size <= 0 {
+            return None;
+        }
+        let mapping =
+            Handle(CreateFileMappingW(file.0, None, PAGE_READONLY, 0, 0, PCWSTR::null()).ok()?);
+        // The view keeps the file mapped after both handles are closed.
+        let view = MapViewOfFile(mapping.0, FILE_MAP_READ, 0, 0, 0);
+        if view.Value.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(
+            view.Value as *const u8,
+            size as usize,
+        ))
+    }
+}

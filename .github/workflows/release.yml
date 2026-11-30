@@ -1,0 +1,231 @@
+name: Release
+
+# Runs when a version tag (v1.2.3) is pushed, or manually via workflow_dispatch.
+# Builds clean release binaries for Windows x64 and Windows ARM64, packages both portable ZIP
+# and Inno Setup installer variants for each architecture, signs them if Azure Artifact Signing
+# is configured, and publishes them together with SHA256SUMS.txt and build provenance attestations.
+# See docs/windows-security-warnings.md.
+#
+# Signing is switched on by setting these repository *variables* (Settings > Secrets and
+# variables > Actions > Variables):
+#   SIGNING_ENDPOINT   e.g. https://eus.codesigning.azure.net/
+#   SIGNING_ACCOUNT    Artifact Signing account name
+#   SIGNING_PROFILE    certificate profile name (Public Trust)
+# and these *secrets* for the Azure login (OpenID Connect, no password is stored):
+#   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+# Without them the release is published unsigned.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.3.0). Leave empty for a dry-run artifact build."
+        required: false
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write       # create/update GitHub Releases
+  id-token: write       # Azure OIDC login and build provenance attestation
+  attestations: write
+
+jobs:
+  build:
+    name: Build Release Binary (Windows ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            runner: windows-2025
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # No build cache on purpose: a release is built from nothing but the tagged source.
+
+      - name: Verify tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse version from Cargo.toml"
+          }
+          $crateVersion = $Matches[1]
+          $tagVersion = "${{ github.ref_name }}".TrimStart('v')
+          $tagBase = ($tagVersion -split '-', 2)[0]
+          if ($tagBase -ne $crateVersion) {
+            throw "Tag '${{ github.ref_name }}' does not match Cargo.toml version '$crateVersion'."
+          }
+          Write-Host "Version check passed: tag=${{ github.ref_name }}, crate=$crateVersion"
+
+      - name: Test
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rtm-release-bin-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/rtm.exe
+          retention-days: 1
+
+  release:
+    name: Package, Sign & Publish
+    needs: build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: rtm-release-bin-x64
+          path: artifacts/x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: rtm-release-bin-arm64
+          path: artifacts/arm64
+
+      - name: Resolve version and release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse version from Cargo.toml"
+          }
+          $crateVersion = $Matches[1]
+
+          if ("${{ github.event_name }}" -eq "push") {
+            $releaseTag = "${{ github.ref_name }}"
+            $version = $releaseTag.TrimStart('v')
+            $isPrerelease = ($version -match '-')
+          } else {
+            $releaseTag = "${{ inputs.tag }}".Trim()
+            $version = if ($releaseTag) { $releaseTag.TrimStart('v') } else { $crateVersion }
+            $isPrerelease = ("${{ inputs.prerelease }}" -eq "true") -or ($version -match '-')
+          }
+
+          "version=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          "tag=$releaseTag" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          "prerelease=$($isPrerelease.ToString().ToLower())" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          Write-Host "version=$version tag=$releaseTag prerelease=$isPrerelease"
+
+      - name: Azure login
+        if: vars.SIGNING_ACCOUNT != ''
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign rtm.exe binaries
+        if: vars.SIGNING_ACCOUNT != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\artifacts\x64\rtm.exe
+            ${{ github.workspace }}\artifacts\arm64\rtm.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Package Windows x64 & ARM64 (Portable + Setup)
+        shell: pwsh
+        run: |
+          foreach ($arch in @("x64", "arm64")) {
+            & .\packaging\windows\package.ps1 `
+              -Version "${{ steps.meta.outputs.version }}" `
+              -Arch $arch `
+              -ExePath "artifacts\$arch\rtm.exe" `
+              -OutDir "dist"
+          }
+
+      - name: Sign Inno Setup installers
+        if: vars.SIGNING_ACCOUNT != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\dist\rtm-${{ steps.meta.outputs.version }}-windows-x64-setup.exe
+            ${{ github.workspace }}\dist\rtm-${{ steps.meta.outputs.version }}-windows-arm64-setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $sums = Get-ChildItem dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          $sums | Out-File -Encoding ascii dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $baseVer = ($ver -split '-', 2)[0]
+          $content = Get-Content CHANGELOG.md -Raw
+          $pattern = "(?ms)^##\s+$([regex]::Escape($baseVer))\s*\r?\n(.*?)(?=^##\s+|\z)"
+          if ($content -match $pattern) {
+            $body = $Matches[1].Trim()
+            $body | Out-File -Encoding utf8 dist-notes.md
+            "has_notes=true" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          } else {
+            "has_notes=false" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          }
+
+      - name: Upload release bundle as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtm-release-${{ steps.meta.outputs.version }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Attest build provenance
+        if: steps.meta.outputs.tag != ''
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.exe
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Rust Task Manager ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'dist-notes.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
+          files: |
+            dist/*.zip
+            dist/*.exe
+            dist/SHA256SUMS.txt
