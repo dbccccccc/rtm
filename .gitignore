@@ -1,3 +1,3 @@
 /target
-/rtm.exe
-
+/rtm*.exe
+/SHA256SUMS.txt

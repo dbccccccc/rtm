@@ -1,38 +1,113 @@
 name: CI
 
+# Checks every push to main/dev and pull request across Windows x64 & ARM64,
+# including portable ZIP and Inno Setup installer packaging verification.
+# Tagged releases are published by release.yml.
+
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
+    branches: [main, dev]
   pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  lint:
+    name: Format & Clippy
+    runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint-x64
       - name: Format
         run: cargo fmt --check
       - name: Lint
-        run: cargo clippy --release
+        run: cargo clippy --release --locked
+
+  build:
+    name: Build & Test (Windows ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            runner: windows-2025
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-${{ matrix.arch }}
       - name: Test
-        run: cargo test --release
+        run: cargo test --release --locked --target ${{ matrix.target }}
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
-          name: rtm-windows-x64
-          path: target/release/rtm.exe
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+          name: rtm-ci-bin-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/rtm.exe
+          retention-days: 3
+
+  package:
+    name: Package Verification (Portable & Installer)
+    needs: [lint, build]
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
         with:
-          files: target/release/rtm.exe
-          generate_release_notes: true
+          name: rtm-ci-bin-x64
+          path: artifacts/x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: rtm-ci-bin-arm64
+          path: artifacts/arm64
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Package Windows x64 & ARM64 (Portable + Setup)
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse version from Cargo.toml"
+          }
+          $version = $Matches[1]
+          foreach ($arch in @("x64", "arm64")) {
+            & .\packaging\windows\package.ps1 `
+              -Version $version `
+              -Arch $arch `
+              -ExePath "artifacts\$arch\rtm.exe" `
+              -OutDir "dist"
+          }
+          Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Out-File -Encoding ascii dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rtm-windows-packages
+          path: dist/*
+          retention-days: 7
