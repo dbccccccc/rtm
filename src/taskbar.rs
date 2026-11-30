@@ -17,18 +17,23 @@ use crate::tray::{self, TrayCommand};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMNCRP_DISABLED, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, GetDC, GetDeviceCaps, GetMonitorInfoW,
-    HBITMAP, HDC, HFONT, HGDIOBJ, LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, GdiFlush, GetDC, GetDeviceCaps,
+    GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT, ValidateRect,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, KEY_READ};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -36,14 +41,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowExW, FindWindowW, GW_HWNDPREV, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetWindow, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
-    IsWindowVisible, KillTimer, LoadCursorW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WM_APP, WM_DISPLAYCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowPos,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCPAINT, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -80,6 +86,9 @@ static BAR_HWND: AtomicIsize = AtomicIsize::new(0);
 static STYLE: AtomicU8 = AtomicU8::new(1);
 static METRICS: AtomicU8 = AtomicU8::new(0x1f);
 static OFFSET_X: AtomicI32 = AtomicI32::new(0);
+static LIGHT_TASKBAR: AtomicBool = AtomicBool::new(false);
+static LIGHT_TASKBAR_INIT: AtomicBool = AtomicBool::new(false);
+static LOGICAL_TASKBAR_H: AtomicI32 = AtomicI32::new(48);
 
 fn style_to_u8(s: TaskbarStyle) -> u8 {
     match s {
@@ -620,8 +629,9 @@ impl Canvas {
                 let is_last = i + 1 == take;
                 let v = if is_last { current } else { val }.clamp(0.0, 1.0);
                 let from_right = (take - 1 - i) as f32;
-                let px = (inner_x + inner_w - from_right * step + if is_last { 0.0 } else { slide })
-                    .clamp(inner_x, inner_x + inner_w);
+                let px = (inner_x + inner_w - from_right * step
+                    + if is_last { 0.0 } else { slide })
+                .clamp(inner_x, inner_x + inner_w);
                 let py = inner_y + inner_h - v * inner_h;
                 pts.push((px, py));
             }
@@ -710,6 +720,7 @@ impl Canvas {
 struct TextRaster {
     dc: HDC,
     bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
     bits: *mut u8,
     w: usize,
     h: usize,
@@ -731,6 +742,7 @@ impl TextRaster {
             let mut r = Self {
                 dc,
                 bmp: HBITMAP::default(),
+                old_bmp: HGDIOBJ::default(),
                 bits: std::ptr::null_mut(),
                 w: 0,
                 h: 0,
@@ -771,6 +783,10 @@ impl TextRaster {
             let nw = w.max(self.w).max(64);
             let nh = h.max(self.h).max(32);
             if !self.bmp.0.is_null() {
+                if !self.old_bmp.0.is_null() {
+                    SelectObject(self.dc, self.old_bmp);
+                    self.old_bmp = HGDIOBJ::default();
+                }
                 let _ = DeleteObject(HGDIOBJ(self.bmp.0));
                 self.bmp = HBITMAP::default();
                 self.bits = std::ptr::null_mut();
@@ -788,9 +804,10 @@ impl TextRaster {
                 ..Default::default()
             };
             let mut ptr: *mut c_void = std::ptr::null_mut();
-            if let Ok(bmp) = CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut ptr, None, 0)
+            if let Ok(bmp) =
+                CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut ptr, None, 0)
             {
-                SelectObject(self.dc, HGDIOBJ(bmp.0));
+                self.old_bmp = SelectObject(self.dc, HGDIOBJ(bmp.0));
                 self.bmp = bmp;
                 self.bits = ptr as *mut u8;
                 self.w = nw;
@@ -846,6 +863,8 @@ impl TextRaster {
                 align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             SelectObject(self.dc, prev_font);
+            // Ensure GDI finishes writing to the DIB section before CPU reads `self.bits`.
+            let _ = GdiFlush();
 
             // Composite grayscale coverage onto the premultiplied canvas.
             for row in 0..uh {
@@ -853,8 +872,7 @@ impl TextRaster {
                 if cy < 0 || (cy as usize) >= canvas.h {
                     continue;
                 }
-                let row_slice =
-                    std::slice::from_raw_parts(self.bits.add(row * self.w * 4), uw * 4);
+                let row_slice = std::slice::from_raw_parts(self.bits.add(row * self.w * 4), uw * 4);
                 for col in 0..uw {
                     let cov = row_slice[col * 4 + 1]; // green channel = grayscale alpha
                     if cov > 0 {
@@ -871,6 +889,9 @@ impl Drop for TextRaster {
     fn drop(&mut self) {
         unsafe {
             if !self.bmp.0.is_null() {
+                if !self.old_bmp.0.is_null() {
+                    SelectObject(self.dc, self.old_bmp);
+                }
                 let _ = DeleteObject(HGDIOBJ(self.bmp.0));
             }
             let _ = DeleteObject(HGDIOBJ(self.font_label.0));
@@ -919,29 +940,130 @@ unsafe fn create_fonts(scale: f32) -> (HFONT, HFONT, HFONT, HFONT) {
     }
 }
 
-/// Push a premultiplied BGRA `Canvas` onto a `WS_EX_LAYERED` window.
-unsafe fn present_layered(hwnd: HWND, canvas: &Canvas, pos: Option<POINT>) {
+/// Disable DWM transition animations, non-client frame rendering, rounded-corner clipping, and
+/// Aero Peek interference on our per-pixel-alpha overlay windows (prevents 1-frame black flashes
+/// on show, hover, drag, and style/metric switches).
+unsafe fn configure_layered_window(hwnd: HWND) {
     unsafe {
-        let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: canvas.w as i32,
-                biHeight: -(canvas.h as i32), // top-down matches Canvas row order
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+        let disable_transitions: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disable_transitions as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let nc_disabled = DWMNCRP_DISABLED.0 as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &nc_disabled as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let no_round = DWMWCP_DONOTROUND.0 as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &no_round as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let exclude_peek: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_EXCLUDED_FROM_PEEK,
+            &exclude_peek as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Persistent DIB surface for flicker-free `UpdateLayeredWindow` presentation.
+/// Only reallocates its GDI bitmap when dimensions change and only passes `pptDst`/`psize` to
+/// `UpdateLayeredWindow` when position/size actually changed (or before first show).
+struct LayeredSurface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut u8,
+    w: usize,
+    h: usize,
+    last_pos: Option<POINT>,
+    last_size: Option<(usize, usize)>,
+}
+
+impl LayeredSurface {
+    unsafe fn new() -> Option<Self> {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.0.is_null() {
+                return None;
+            }
+            Some(Self {
+                dc,
+                bmp: HBITMAP::default(),
+                old_bmp: HGDIOBJ::default(),
+                bits: std::ptr::null_mut(),
+                w: 0,
+                h: 0,
+                last_pos: None,
+                last_size: None,
+            })
+        }
+    }
+
+    unsafe fn ensure_size(&mut self, w: usize, h: usize) -> bool {
+        if w == self.w && h == self.h && !self.bits.is_null() {
+            return true;
+        }
+        unsafe {
+            if !self.bmp.0.is_null() {
+                if !self.old_bmp.0.is_null() {
+                    SelectObject(self.dc, self.old_bmp);
+                    self.old_bmp = HGDIOBJ::default();
+                }
+                let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+                self.bmp = HBITMAP::default();
+                self.bits = std::ptr::null_mut();
+                self.w = 0;
+                self.h = 0;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down matches Canvas row order
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        if let Ok(hbmp) = CreateDIBSection(Some(hdc_mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-            && !bits.is_null()
-        {
-            std::ptr::copy_nonoverlapping(canvas.px.as_ptr(), bits as *mut u8, canvas.px.len());
-            let old = SelectObject(hdc_mem, HGDIOBJ(hbmp.0));
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            if let Ok(hbmp) =
+                CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                && !bits.is_null()
+            {
+                self.old_bmp = SelectObject(self.dc, HGDIOBJ(hbmp.0));
+                self.bmp = hbmp;
+                self.bits = bits as *mut u8;
+                self.w = w;
+                self.h = h;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Push a premultiplied BGRA `Canvas` onto a `WS_EX_LAYERED` window.
+    unsafe fn present(&mut self, hwnd: HWND, canvas: &Canvas, pos: POINT, force_geom: bool) {
+        unsafe {
+            if !self.ensure_size(canvas.w, canvas.h) {
+                return;
+            }
+            std::ptr::copy_nonoverlapping(canvas.px.as_ptr(), self.bits, canvas.px.len());
+            let pos_changed = force_geom || self.last_pos != Some(pos);
+            let size_changed = force_geom || self.last_size != Some((canvas.w, canvas.h));
             let size = SIZE {
                 cx: canvas.w as i32,
                 cy: canvas.h as i32,
@@ -953,22 +1075,43 @@ unsafe fn present_layered(hwnd: HWND, canvas: &Canvas, pos: Option<POINT>) {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            let ok = UpdateLayeredWindow(
                 hwnd,
-                Some(hdc_screen),
-                pos.as_ref().map(|p| p as *const POINT),
-                Some(&size),
-                Some(hdc_mem),
+                None,
+                if pos_changed {
+                    Some(&pos as *const POINT)
+                } else {
+                    None
+                },
+                if size_changed { Some(&size) } else { None },
+                Some(self.dc),
                 Some(&pt_src),
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
-            SelectObject(hdc_mem, old);
-            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            )
+            .is_ok();
+            if ok {
+                self.last_pos = Some(pos);
+                self.last_size = Some((canvas.w, canvas.h));
+            }
         }
-        let _ = DeleteDC(hdc_mem);
-        let _ = ReleaseDC(None, hdc_screen);
+    }
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.bmp.0.is_null() {
+                if !self.old_bmp.0.is_null() {
+                    SelectObject(self.dc, self.old_bmp);
+                }
+                let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+            }
+            if !self.dc.0.is_null() {
+                let _ = DeleteDC(self.dc);
+            }
+        }
     }
 }
 
@@ -981,6 +1124,7 @@ struct LayoutSpec {
     pad_x: i32,
     item_gap: i32,
     inner_gap: i32,
+    net_arrow_w: i32,
     net_text_w: i32,
     pct_text_w: i32,
     graph_w: i32,
@@ -997,11 +1141,12 @@ impl LayoutSpec {
             pad_x: s(8.0),
             item_gap: s(10.0),
             inner_gap: s(5.0),
-            net_text_w: s(64.0),
+            net_arrow_w: s(9.0),
+            net_text_w: s(70.0),
             pct_text_w: s(32.0),
             graph_w: s(28.0),
             bar_single_w: s(5.0),
-            bar_net_w: s(11.0),
+            bar_net_w: s(12.0),
             win_h,
         }
     }
@@ -1069,15 +1214,17 @@ fn render_bar_canvas(
     let mut canvas = Canvas::new(w, h);
     let col = BarColors::for_theme(light);
 
-    // Subtle Windows 11 pill highlight on hover (transparent otherwise so the taskbar shows through).
+    // Subtle Windows 11 pill highlight on hover. When unhovered, paint an invisible alpha=1 pill
+    // interior so Win32 hit-testing stays continuous across gaps between metric items (outer
+    // corners stay alpha=0 so the taskbar shows through).
+    let pill_radius = 6.0 * scale;
     if hovered {
-        let radius = 6.0 * scale;
         canvas.fill_rounded_rect(
             0.5,
             0.5,
             w as f32 - 1.0,
             h as f32 - 1.0,
-            radius,
+            pill_radius,
             col.hover_bg,
             col.hover_alpha,
         );
@@ -1086,15 +1233,26 @@ fn render_bar_canvas(
             0.5,
             w as f32 - 1.0,
             h as f32 - 1.0,
-            radius,
+            pill_radius,
             col.hover_border,
             col.hover_border_alpha,
+        );
+    } else {
+        canvas.fill_rounded_rect(
+            0.5,
+            0.5,
+            w as f32 - 1.0,
+            h as f32 - 1.0,
+            pill_radius,
+            [0, 0, 0],
+            1,
         );
     }
 
     let graphic_h = (h as f32 - 10.0 * scale).clamp(16.0 * scale, 26.0 * scale);
     let graphic_y = (h as f32 - graphic_h) * 0.5;
-    let line_h = (h as i32 / 2).max(10);
+    let line_h = ((graphic_h * 0.54).round() as i32)
+        .clamp((11.0 * scale).round() as i32, (h as i32 / 2).max(10));
     let top_y = ((h as i32 - line_h * 2) / 2).max(0);
     let bot_y = top_y + line_h;
 
@@ -1111,7 +1269,15 @@ fn render_bar_canvas(
             TaskbarStyle::Graph => {
                 let bw = spec.graph_w as f32;
                 let r = 3.0 * scale;
-                canvas.fill_rounded_rect(gx, graphic_y, bw, graphic_h, r, col.box_bg, col.box_alpha);
+                canvas.fill_rounded_rect(
+                    gx,
+                    graphic_y,
+                    bw,
+                    graphic_h,
+                    r,
+                    col.box_bg,
+                    col.box_alpha,
+                );
                 let inv_scale = 1.0 / sample.net_scale.max(1.0);
                 let down_norm: Vec<f32> = sample
                     .net_down_hist
@@ -1159,7 +1325,8 @@ fn render_bar_canvas(
                 spec.graph_w
             }
             TaskbarStyle::Bars => {
-                let single = (spec.bar_net_w - 2).max(4) as f32 * 0.5;
+                let bar_gap = (2.0 * scale).round().max(2.0);
+                let single = ((spec.bar_net_w as f32 - bar_gap) * 0.5).max(2.0);
                 canvas.draw_level_bar(
                     gx,
                     graphic_y,
@@ -1171,7 +1338,7 @@ fn render_bar_canvas(
                     col.track_alpha,
                 );
                 canvas.draw_level_bar(
-                    gx + single + 2.0,
+                    gx + single + bar_gap,
                     graphic_y,
                     single,
                     graphic_h,
@@ -1186,28 +1353,54 @@ fn render_bar_canvas(
         };
         let tx = x + gw + spec.inner_gap;
         if let Some(trast) = raster.as_deref_mut() {
-            let up = format!("\u{2191}{}", fmt_net_bytes(sample.net_up_bytes));
-            let down = format!("\u{2193}{}", fmt_net_bytes(sample.net_down_bytes));
+            let up = fmt_net_bytes(sample.net_up_bytes);
+            let down = fmt_net_bytes(sample.net_down_bytes);
+            let val_x = tx + spec.net_arrow_w;
+            let val_w = (spec.net_text_w - spec.net_arrow_w).max(16);
             unsafe {
                 trast.draw_text(
                     &mut canvas,
                     trast.font_label,
-                    &up,
+                    "\u{2191}",
                     tx,
                     top_y,
-                    spec.net_text_w,
+                    spec.net_arrow_w,
+                    line_h,
+                    col.net_up,
+                    250,
+                    false,
+                );
+                trast.draw_text(
+                    &mut canvas,
+                    trast.font_label,
+                    &up,
+                    val_x,
+                    top_y,
+                    val_w,
                     line_h,
                     if col.light { col.text } else { col.text_dim },
-                    240,
+                    245,
+                    false,
+                );
+                trast.draw_text(
+                    &mut canvas,
+                    trast.font_value,
+                    "\u{2193}",
+                    tx,
+                    bot_y,
+                    spec.net_arrow_w,
+                    line_h,
+                    col.net_down,
+                    255,
                     false,
                 );
                 trast.draw_text(
                     &mut canvas,
                     trast.font_value,
                     &down,
-                    tx,
+                    val_x,
                     bot_y,
-                    spec.net_text_w,
+                    val_w,
                     line_h,
                     col.text,
                     255,
@@ -1284,19 +1477,18 @@ fn render_bar_canvas(
             TaskbarStyle::Graph => {
                 let bw = spec.graph_w as f32;
                 let r = 3.0 * scale;
-                canvas.fill_rounded_rect(gx, graphic_y, bw, graphic_h, r, col.box_bg, col.box_alpha);
-                let norm: Vec<f32> = hist.iter().map(|v| (v / 100.0).clamp(0.0, 1.0)).collect();
-                canvas.draw_sparkline(
+                canvas.fill_rounded_rect(
                     gx,
                     graphic_y,
                     bw,
                     graphic_h,
-                    &norm,
-                    level,
-                    scroll_t,
-                    rgb,
-                    true,
-                    true,
+                    r,
+                    col.box_bg,
+                    col.box_alpha,
+                );
+                let norm: Vec<f32> = hist.iter().map(|v| (v / 100.0).clamp(0.0, 1.0)).collect();
+                canvas.draw_sparkline(
+                    gx, graphic_y, bw, graphic_h, &norm, level, scroll_t, rgb, true, true,
                 );
                 canvas.stroke_rounded_rect(
                     gx,
@@ -1573,10 +1765,10 @@ unsafe fn query_taskbar() -> Option<TaskbarGeom> {
         };
 
         // Intersection with monitor decides whether an auto-hide taskbar is currently hidden.
-        let vis_w = (bar_rect.right.min(monitor_rect.right) - bar_rect.left.max(monitor_rect.left))
-            .max(0);
-        let vis_h = (bar_rect.bottom.min(monitor_rect.bottom) - bar_rect.top.max(monitor_rect.top))
-            .max(0);
+        let vis_w =
+            (bar_rect.right.min(monitor_rect.right) - bar_rect.left.max(monitor_rect.left)).max(0);
+        let vis_h =
+            (bar_rect.bottom.min(monitor_rect.bottom) - bar_rect.top.max(monitor_rect.top)).max(0);
         let visible = IsWindowVisible(tray_hwnd).as_bool() && vis_w >= 64 && vis_h >= 16;
 
         let notify_cls = wide("TrayNotifyWnd");
@@ -1642,6 +1834,8 @@ struct State {
     commands: Sender<TrayCommand>,
     repaint: Box<dyn Fn()>,
     tip_hwnd: HWND,
+    bar_surface: LayeredSurface,
+    tip_surface: LayeredSurface,
     raster: TextRaster,
     taskbar_created: u32,
 
@@ -1661,6 +1855,7 @@ struct State {
     hovered: bool,
     hover_since: Option<Instant>,
     tip_shown: bool,
+    tip_key: Option<(u64, bool, u32, RECT)>,
     menu_open: bool,
 
     dragging: bool,
@@ -1707,6 +1902,7 @@ impl State {
     fn hide_tip(&mut self) {
         if self.tip_shown {
             self.tip_shown = false;
+            self.tip_key = None;
             unsafe {
                 let _ = ShowWindow(self.tip_hwnd, SW_HIDE);
             }
@@ -1718,8 +1914,18 @@ impl State {
             self.hide_tip();
             return;
         }
+        let key = (
+            self.sample.seq,
+            self.light_theme,
+            (self.scale * 100.0).round() as u32,
+            self.last_rect,
+        );
+        if self.tip_shown && self.tip_key == Some(key) {
+            return;
+        }
         unsafe {
-            let canvas = render_tooltip(&self.sample, self.light_theme, self.scale, &mut self.raster);
+            let canvas =
+                render_tooltip(&self.sample, self.light_theme, self.scale, &mut self.raster);
             let gap = (8.0 * self.scale).round() as i32;
             let bar_cx = (self.last_rect.left + self.last_rect.right) / 2;
             let mut tx = bar_cx - canvas.w as i32 / 2;
@@ -1733,19 +1939,27 @@ impl State {
                 tx = tx.clamp(mr.left + 6, (mr.right - canvas.w as i32 - 6).max(mr.left));
                 ty = ty.clamp(mr.top + 6, (mr.bottom - canvas.h as i32 - 6).max(mr.top));
             }
-            present_layered(self.tip_hwnd, &canvas, Some(POINT { x: tx, y: ty }));
-            if !self.tip_shown {
+            let need_show = !self.tip_shown;
+            self.tip_surface
+                .present(self.tip_hwnd, &canvas, POINT { x: tx, y: ty }, need_show);
+            if need_show {
                 self.tip_shown = true;
                 let _ = SetWindowPos(
                     self.tip_hwnd,
                     Some(HWND_TOPMOST),
-                    tx,
-                    ty,
-                    canvas.w as i32,
-                    canvas.h as i32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOACTIVATE
+                        | SWP_NOREDRAW
+                        | SWP_NOSENDCHANGING
+                        | SWP_SHOWWINDOW,
                 );
             }
+            self.tip_key = Some(key);
         }
     }
 
@@ -1775,8 +1989,7 @@ impl State {
             return;
         };
 
-        let fullscreen =
-            unsafe { fullscreen_app_active(geom.monitor_rect, hwnd, self.tip_hwnd) };
+        let fullscreen = unsafe { fullscreen_app_active(geom.monitor_rect, hwnd, self.tip_hwnd) };
         if !geom.visible || fullscreen {
             if self.shown {
                 self.shown = false;
@@ -1801,6 +2014,10 @@ impl State {
             (40.0 * scale).round() as i32
         };
         self.taskbar_h = eff_h;
+        LOGICAL_TASKBAR_H.store(
+            (eff_h as f32 / scale).round().clamp(32.0, 64.0) as i32,
+            Ordering::Relaxed,
+        );
         self.on_top_edge = geom.on_top_edge;
 
         let (levels, scroll_t, still_animating) = self.current_anim();
@@ -1837,30 +2054,27 @@ impl State {
         let x = (default_x + OFFSET_X.load(Ordering::Relaxed)).clamp(min_x, max_x);
         let y = geom.bar_rect.top + (tb_h - h) / 2;
 
-        let new_rect = RECT {
+        self.last_rect = RECT {
             left: x,
             top: y,
             right: x + w,
             bottom: y + h,
         };
-        let moved = new_rect != self.last_rect;
-        self.last_rect = new_rect;
 
+        let need_show = !self.shown;
         unsafe {
-            present_layered(hwnd, &canvas, Some(POINT { x, y }));
-            // Ensure we stay above Shell_TrayWnd whenever Explorer re-asserts topmost.
-            let need_top = force_zorder || !self.shown || moved || !is_above(hwnd, geom.tray_hwnd);
-            if need_top {
-                let flags = SWP_NOACTIVATE
-                    | SWP_SHOWWINDOW
-                    | if !moved {
-                        SWP_NOMOVE | SWP_NOSIZE
-                    } else {
-                        Default::default()
-                    };
-                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
-            } else if !self.shown {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            self.bar_surface
+                .present(hwnd, &canvas, POINT { x, y }, need_show);
+            // UpdateLayeredWindow already positioned and sized the layered surface atomically;
+            // only use SetWindowPos for Z-order / initial show, never for move/size or redraw.
+            let need_zorder = force_zorder || need_show || !is_above(hwnd, geom.tray_hwnd);
+            if need_zorder {
+                let mut flags =
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING;
+                if need_show {
+                    flags |= SWP_SHOWWINDOW;
+                }
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             }
         }
         self.shown = true;
@@ -1921,16 +2135,40 @@ impl State {
 
             // Metrics submenu
             if let Ok(metrics_menu) = CreatePopupMenu() {
-                item(metrics_menu, CMD_METRIC_NET, tr("Network"), cur_metrics.network, true);
+                item(
+                    metrics_menu,
+                    CMD_METRIC_NET,
+                    tr("Network"),
+                    cur_metrics.network,
+                    true,
+                );
                 item(metrics_menu, CMD_METRIC_CPU, "CPU", cur_metrics.cpu, true);
                 item(metrics_menu, CMD_METRIC_GPU, "GPU", cur_metrics.gpu, true);
-                item(metrics_menu, CMD_METRIC_MEM, tr("Memory"), cur_metrics.memory, true);
-                item(metrics_menu, CMD_METRIC_DISK, tr("Disk"), cur_metrics.disk, true);
+                item(
+                    metrics_menu,
+                    CMD_METRIC_MEM,
+                    tr("Memory"),
+                    cur_metrics.memory,
+                    true,
+                );
+                item(
+                    metrics_menu,
+                    CMD_METRIC_DISK,
+                    tr("Disk"),
+                    cur_metrics.disk,
+                    true,
+                );
                 let title = wide(tr("Displayed metrics"));
                 let _ = AppendMenuW(menu, MF_POPUP, metrics_menu.0 as usize, pcwstr(&title));
             }
 
-            item(menu, CMD_RESET_POS, tr("Reset taskbar position"), false, has_offset);
+            item(
+                menu,
+                CMD_RESET_POS,
+                tr("Reset taskbar position"),
+                false,
+                has_offset,
+            );
             item(menu, CMD_HIDE_BAR, tr("Hide taskbar bar"), false, true);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             item(
@@ -1970,9 +2208,8 @@ impl State {
                 }
                 CMD_STYLE_GRAPH => self.mutate_settings(hwnd, |s| s.taskbar = TaskbarStyle::Graph),
                 CMD_STYLE_BARS => self.mutate_settings(hwnd, |s| s.taskbar = TaskbarStyle::Bars),
-                CMD_METRIC_NET => {
-                    self.mutate_settings(hwnd, |s| s.meter_metrics.network = !s.meter_metrics.network)
-                }
+                CMD_METRIC_NET => self
+                    .mutate_settings(hwnd, |s| s.meter_metrics.network = !s.meter_metrics.network),
                 CMD_METRIC_CPU => {
                     self.mutate_settings(hwnd, |s| s.meter_metrics.cpu = !s.meter_metrics.cpu)
                 }
@@ -1995,7 +2232,8 @@ impl State {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     tray::shutdown();
                     self.shared.quit();
-                    self.shared.wait_done(std::time::Duration::from_millis(1500));
+                    self.shared
+                        .wait_done(std::time::Duration::from_millis(1500));
                     std::process::exit(0);
                 }
                 _ => {}
@@ -2042,12 +2280,31 @@ unsafe fn is_above(hwnd: HWND, other: HWND) -> bool {
     }
 }
 
+fn handle_layered_paint_msg(hwnd: HWND, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_PAINT => {
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            Some(LRESULT(0))
+        }
+        WM_NCPAINT => Some(LRESULT(0)),
+        WM_NCCALCSIZE if wparam.0 != 0 => Some(LRESULT(0)),
+        WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn tip_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(res) = handle_layered_paint_msg(hwnd, msg, wparam) {
+        return res;
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -2057,6 +2314,9 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(res) = handle_layered_paint_msg(hwnd, msg, wparam) {
+        return res;
+    }
     let handled = STATE.with(|s| {
         let Ok(mut guard) = s.try_borrow_mut() else {
             return false;
@@ -2077,6 +2337,8 @@ unsafe extern "system" fn wnd_proc(
                     }
                     TIMER_DOCK => {
                         let light = system_uses_light_taskbar();
+                        LIGHT_TASKBAR.store(light, Ordering::Relaxed);
+                        LIGHT_TASKBAR_INIT.store(true, Ordering::Relaxed);
                         if light != state.light_theme {
                             state.light_theme = light;
                         }
@@ -2173,7 +2435,10 @@ unsafe extern "system" fn wnd_proc(
                 true
             }
             WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
-                state.light_theme = system_uses_light_taskbar();
+                let light = system_uses_light_taskbar();
+                LIGHT_TASKBAR.store(light, Ordering::Relaxed);
+                LIGHT_TASKBAR_INIT.store(true, Ordering::Relaxed);
+                state.light_theme = light;
                 state.sync_and_paint(hwnd, true);
                 true
             }
@@ -2191,7 +2456,10 @@ unsafe extern "system" fn wnd_proc(
             }
             m if m == state.taskbar_created && m != 0 => {
                 state.shown = false;
-                state.light_theme = system_uses_light_taskbar();
+                let light = system_uses_light_taskbar();
+                LIGHT_TASKBAR.store(light, Ordering::Relaxed);
+                LIGHT_TASKBAR_INIT.store(true, Ordering::Relaxed);
+                state.light_theme = light;
                 state.sync_and_paint(hwnd, true);
                 true
             }
@@ -2281,8 +2549,15 @@ pub fn spawn(
                 return;
             };
 
+            configure_layered_window(hwnd);
+            configure_layered_window(tip_hwnd);
+
             let scale = dpi_scale();
-            let Some(raster) = TextRaster::new(scale) else {
+            let (Some(raster), Some(bar_surface), Some(tip_surface)) = (
+                TextRaster::new(scale),
+                LayeredSurface::new(),
+                LayeredSurface::new(),
+            ) else {
                 let _ = DestroyWindow(tip_hwnd);
                 let _ = DestroyWindow(hwnd);
                 return;
@@ -2292,6 +2567,9 @@ pub fn spawn(
             let snap = shared.snapshot();
             let init_sample = BarSample::from_snapshot(&snap);
             let init_levels = AnimLevels::from_sample(&init_sample);
+            let init_light = system_uses_light_taskbar();
+            LIGHT_TASKBAR.store(init_light, Ordering::Relaxed);
+            LIGHT_TASKBAR_INIT.store(true, Ordering::Relaxed);
 
             STATE.with(|s| {
                 *s.borrow_mut() = Some(State {
@@ -2299,6 +2577,8 @@ pub fn spawn(
                     commands,
                     repaint: Box::new(repaint),
                     tip_hwnd,
+                    bar_surface,
+                    tip_surface,
                     raster,
                     taskbar_created: RegisterWindowMessageW(pcwstr(&created)),
                     sample: init_sample,
@@ -2306,7 +2586,7 @@ pub fn spawn(
                     target_levels: init_levels,
                     anim_start: None,
                     anim_running: false,
-                    light_theme: system_uses_light_taskbar(),
+                    light_theme: init_light,
                     scale,
                     taskbar_h: 48,
                     on_top_edge: false,
@@ -2315,6 +2595,7 @@ pub fn spawn(
                     hovered: false,
                     hover_since: None,
                     tip_shown: false,
+                    tip_key: None,
                     menu_open: false,
                     dragging: false,
                     drag_moved: false,
@@ -2363,6 +2644,72 @@ pub fn is_active() -> bool {
     STYLE.load(Ordering::Relaxed) != 0
         && METRICS.load(Ordering::Relaxed) != 0
         && BAR_HWND.load(Ordering::Relaxed) != 0
+}
+
+/// Whether the Windows taskbar currently uses a light theme (kept synced by the taskbar thread).
+pub fn is_light_taskbar() -> bool {
+    if LIGHT_TASKBAR_INIT.load(Ordering::Relaxed) {
+        LIGHT_TASKBAR.load(Ordering::Relaxed)
+    } else {
+        let light = system_uses_light_taskbar();
+        LIGHT_TASKBAR.store(light, Ordering::Relaxed);
+        LIGHT_TASKBAR_INIT.store(true, Ordering::Relaxed);
+        light
+    }
+}
+
+/// Convert premultiplied BGRA (Win32 DIB / `Canvas`) to premultiplied RGBA (egui `ColorImage`).
+pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bgra.len());
+    for px in bgra.as_chunks::<4>().0 {
+        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    out
+}
+
+thread_local! {
+    static PREVIEW_RASTER: RefCell<Option<TextRaster>> = const { RefCell::new(None) };
+}
+
+/// Render the exact live taskbar status bar content into a premultiplied RGBA image for in-app
+/// preview (single source of truth: calls the exact same `render_bar_canvas` + `TextRaster` path
+/// as the Windows taskbar overlay).
+pub fn render_preview_rgba(
+    style: TaskbarStyle,
+    metrics: MeterMetrics,
+    snap: &Snapshot,
+    light: bool,
+    hovered: bool,
+    scale: f32,
+) -> (usize, usize, Vec<u8>) {
+    let scale = scale.clamp(1.0, 3.0);
+    let taskbar_h =
+        (LOGICAL_TASKBAR_H.load(Ordering::Relaxed).clamp(32, 64) as f32 * scale).round() as i32;
+    let sample = BarSample::from_snapshot(snap);
+    let levels = AnimLevels::from_sample(&sample);
+    let canvas = PREVIEW_RASTER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = unsafe { TextRaster::new(scale) };
+        }
+        if let Some(raster) = slot.as_mut() {
+            unsafe { raster.set_scale(scale) };
+        }
+        render_bar_canvas(
+            style,
+            metrics,
+            &sample,
+            levels,
+            1.0,
+            light,
+            hovered,
+            scale,
+            taskbar_h,
+            slot.as_mut(),
+        )
+    });
+    let rgba = bgra_to_rgba(&canvas.px);
+    (canvas.w, canvas.h, rgba)
 }
 
 pub fn shutdown() {
@@ -2448,8 +2795,18 @@ mod tests {
             disk: false,
         };
 
-        let c_graph_all =
-            render_bar_canvas(TaskbarStyle::Graph, all, &sample, levels, 1.0, false, false, 1.0, 48, None);
+        let c_graph_all = render_bar_canvas(
+            TaskbarStyle::Graph,
+            all,
+            &sample,
+            levels,
+            1.0,
+            false,
+            false,
+            1.0,
+            48,
+            None,
+        );
         let c_graph_one = render_bar_canvas(
             TaskbarStyle::Graph,
             cpu_only,
@@ -2462,8 +2819,18 @@ mod tests {
             48,
             None,
         );
-        let c_bars_all =
-            render_bar_canvas(TaskbarStyle::Bars, all, &sample, levels, 1.0, true, true, 1.0, 48, None);
+        let c_bars_all = render_bar_canvas(
+            TaskbarStyle::Bars,
+            all,
+            &sample,
+            levels,
+            1.0,
+            true,
+            true,
+            1.0,
+            48,
+            None,
+        );
 
         assert!(c_graph_all.w > c_graph_one.w);
         assert!(c_graph_all.w > c_bars_all.w);
@@ -2481,5 +2848,20 @@ mod tests {
             assert_eq!(m.to_bits(), bits);
             assert_eq!(m.any(), bits != 0);
         }
+    }
+
+    #[test]
+    fn preview_rgba_matches_live_taskbar_renderer() {
+        let snap = Snapshot::default();
+        let all = MeterMetrics::default();
+        let (w, h, rgba) = render_preview_rgba(TaskbarStyle::Graph, all, &snap, false, false, 1.0);
+        assert!(w > 100 && h >= 26);
+        assert_eq!(rgba.len(), w * h * 4);
+        // Outer corner remains transparent; interior has rendered content.
+        assert_eq!(rgba[3], 0);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 200));
+
+        // BGRA -> RGBA channel swap preserves premultiplied alpha.
+        assert_eq!(bgra_to_rgba(&[10, 20, 30, 200]), vec![30, 20, 10, 200]);
     }
 }

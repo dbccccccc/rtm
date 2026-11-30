@@ -452,6 +452,8 @@ pub static TABLE: &[(&str, &str, &str)] = &[
     ("Taskbar style", "任务栏样式", "タスク バーのスタイル"),
     ("Displayed metrics", "显示内容", "表示する項目"),
     ("Choose which resources appear on the taskbar status bar.", "选择在任务栏状态栏中显示的资源项。", "タスク バーの状態表示に表示するリソースを選択します。"),
+    ("Preview", "预览", "プレビュー"),
+    ("Select at least one metric to display.", "请至少选择一项要显示的指标。", "表示する項目を 1 つ以上選択してください。"),
     ("Taskbar position", "任务栏位置", "タスク バーの位置"),
     ("Reset", "重置", "リセット"),
     ("Reset taskbar position", "重置任务栏位置", "タスク バーの位置をリセット"),
