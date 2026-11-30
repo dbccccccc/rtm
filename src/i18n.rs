@@ -275,6 +275,11 @@ mod tests {
                                     let remaining = chars.as_str().trim_start();
                                     chars = remaining.chars();
                                 }
+                                Some('\r') if chars.as_str().starts_with('\n') => {
+                                    // CRLF line continuation (e.g. Windows git checkout with autocrlf)
+                                    let remaining = chars.as_str()[1..].trim_start();
+                                    chars = remaining.chars();
+                                }
                                 Some(other) => text.push(other),
                                 None => {}
                             },
