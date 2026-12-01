@@ -11,7 +11,7 @@ use crate::i18n::tr;
 use crate::model::{HISTORY_LEN, Snapshot};
 use crate::settings::{
     DEFAULT_FONT_FAMILY, DEFAULT_TASKBAR_FONT_SIZE, FontWeight, MeterMetrics, Settings, Tab,
-    TaskbarClickAction, TaskbarDock, TaskbarStyle,
+    TaskbarClickAction, TaskbarDock, TaskbarStyle, strip_font_weight_suffix,
 };
 use crate::sys::reg::Key;
 use crate::sys::shell;
@@ -105,6 +105,8 @@ static FONT_SPEC: Mutex<Option<FontSpec>> = Mutex::new(None);
 pub struct FontSpec {
     pub family: String,
     pub weight: FontWeight,
+    pub bold_family: String,
+    pub bold_weight: Option<FontWeight>,
     pub size: u8,
 }
 
@@ -113,6 +115,8 @@ impl Default for FontSpec {
         Self {
             family: DEFAULT_FONT_FAMILY.to_string(),
             weight: FontWeight::Regular,
+            bold_family: String::new(),
+            bold_weight: None,
             size: DEFAULT_TASKBAR_FONT_SIZE,
         }
     }
@@ -128,6 +132,8 @@ impl FontSpec {
         Self {
             family,
             weight: s.font_weight,
+            bold_family: s.bold_font_family.trim().to_string(),
+            bold_weight: s.bold_font_weight,
             size: s.taskbar_font_size.clamp(10, 15),
         }
     }
@@ -1036,23 +1042,45 @@ unsafe fn make_font(px_height: i32, weight: i32, face: &str) -> HFONT {
     }
 }
 
+/// Resolve a saved font family name to its canonical GDI base family when the saved name carried
+/// a weight suffix (e.g. `"HarmonyOS Sans Light"` -> `"HarmonyOS Sans"`) and that base family is
+/// installed, so GDI honours `FontWeight` instead of locking to a single sub-family face.
+pub fn canonical_gdi_face(family: &str) -> &str {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_FONT_FAMILY;
+    }
+    let base = strip_font_weight_suffix(trimmed);
+    if base.len() < trimmed.len()
+        && available_fonts()
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(base))
+    {
+        return base;
+    }
+    trimmed
+}
+
 unsafe fn create_fonts(scale: f32, spec: &FontSpec) -> (HFONT, HFONT, HFONT, HFONT) {
-    let face = if spec.family.trim().is_empty() {
-        DEFAULT_FONT_FAMILY
+    let face = canonical_gdi_face(&spec.family);
+    let bold_face = if spec.bold_family.trim().is_empty() {
+        face
     } else {
-        spec.family.trim()
+        canonical_gdi_face(&spec.bold_family)
     };
     let base_px = spec.size.clamp(10, 15) as f32;
     let label_w = spec.weight.label_weight();
-    let value_w = spec.weight.value_weight();
+    let value_w = spec
+        .bold_weight
+        .map_or_else(|| spec.weight.value_weight(), FontWeight::label_weight);
     unsafe {
         let label = make_font(
             ((base_px - 1.0).max(9.0) * scale).round() as i32,
             label_w,
             face,
         );
-        let value = make_font((base_px * scale).round() as i32, value_w, face);
-        let tip_title = make_font(((base_px + 1.0) * scale).round() as i32, value_w, face);
+        let value = make_font((base_px * scale).round() as i32, value_w, bold_face);
+        let tip_title = make_font(((base_px + 1.0) * scale).round() as i32, value_w, bold_face);
         let tip_body = make_font((base_px * scale).round() as i32, label_w, face);
         (label, value, tip_title, tip_body)
     }
@@ -1113,6 +1141,9 @@ pub fn available_fonts() -> &'static [String] {
             "Meiryo UI",
         ];
 
+        let discovered_lower: HashSet<String> =
+            discovered.iter().map(|n| n.to_ascii_lowercase()).collect();
+
         let mut list: Vec<String> = Vec::with_capacity(discovered.len().max(1));
         let mut seen_lower: HashSet<String> = HashSet::new();
         for &fav in RECOMMENDED {
@@ -1125,7 +1156,17 @@ pub fn available_fonts() -> &'static [String] {
         }
         let mut rest: Vec<String> = discovered
             .into_iter()
-            .filter(|name| seen_lower.insert(name.to_ascii_lowercase()))
+            .filter(|name| {
+                // Collapse weight-suffixed sub-families (e.g. "HarmonyOS Sans Light",
+                // "Microsoft YaHei UI Light") when the base family itself is present; weight is
+                // controlled uniformly by the dedicated Font weight setting.
+                let base = strip_font_weight_suffix(name);
+                if base.len() < name.len() && discovered_lower.contains(&base.to_ascii_lowercase())
+                {
+                    return false;
+                }
+                seen_lower.insert(name.to_ascii_lowercase())
+            })
             .collect();
         rest.sort_by_key(|a| a.to_ascii_lowercase());
         list.extend(rest);

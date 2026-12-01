@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.2
+
+Added
+- Independent customization for **Bold font** (default: same as regular font) and **Bold font weight** (default: Auto, or explicit `300–700`) alongside **Regular font** and **Regular font weight**, applied live across the main interface, taskbar status bar, and Settings preview.
+
+Fixed
+- Fixed mixed Latin/CJK font weight mismatches across the Performance page and UI: weight-suffixed font sub-families (e.g. `HarmonyOS Sans Light`, `MiSans-Regular`) now resolve against their base family variants cleanly, and CJK/Segoe fallback faces (`msyhl.ttc` / `msyh.ttc` / `msyhbd.ttc`) dynamically match the actual regular and bold weight tiers.
+- Fixed `.ttc` font collection index selection so `Microsoft YaHei UI` loads face index `1` consistently between the main UI and taskbar overlay.
+
 ## 0.6.1
 
 Fixed

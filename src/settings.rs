@@ -308,10 +308,17 @@ pub struct Settings {
     pub taskbar_offset_x: i32,
     /// Single-click or double-click on the taskbar status bar / tray icon to open RTM.
     pub taskbar_click: TaskbarClickAction,
-    /// Preferred Windows font family (defaults to Microsoft YaHei UI).
+    /// Preferred Windows font family for regular body text and taskbar labels
+    /// (defaults to Microsoft YaHei UI).
     pub font_family: String,
-    /// Preferred font weight for the taskbar status bar and UI.
+    /// Preferred font weight for regular body text and taskbar labels.
     pub font_weight: FontWeight,
+    /// Preferred Windows font family for bold headings, emphasis, and taskbar values
+    /// (empty = follow `font_family`).
+    pub bold_font_family: String,
+    /// Optional explicit font weight for bold headings, emphasis, and taskbar values
+    /// (`None` = automatically derive a heavier weight from `font_weight`).
+    pub bold_font_weight: Option<FontWeight>,
     /// Base font size (in logical pixels, 10..=15) for the taskbar status bar.
     pub taskbar_font_size: u8,
     /// Closing the window keeps the program (and the meter) running.
@@ -345,6 +352,8 @@ impl Default for Settings {
             taskbar_click: TaskbarClickAction::SingleClick,
             font_family: DEFAULT_FONT_FAMILY.to_string(),
             font_weight: FontWeight::Regular,
+            bold_font_family: String::new(),
+            bold_font_weight: None,
             taskbar_font_size: DEFAULT_TASKBAR_FONT_SIZE,
             close_to_tray: true,
             welcome_seen: false,
@@ -352,6 +361,51 @@ impl Default for Settings {
             takeover_prompt_dismissed: false,
         }
     }
+}
+
+/// Strip a trailing font weight suffix (e.g. `"HarmonyOS Sans Light"` -> `"HarmonyOS Sans"`,
+/// `"MiSans-Regular"` -> `"MiSans"`) so weight selection operates on the base family rather than
+/// locking both regular and bold faces to a single sub-family.
+pub fn strip_font_weight_suffix(name: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        "extra light",
+        "ultra light",
+        "semi light",
+        "extra bold",
+        "ultra bold",
+        "semi bold",
+        "demi bold",
+        "extralight",
+        "ultralight",
+        "semilight",
+        "extrabold",
+        "ultrabold",
+        "semibold",
+        "demibold",
+        "regular",
+        "normal",
+        "medium",
+        "light",
+        "heavy",
+        "black",
+        "thin",
+        "book",
+        "bold",
+    ];
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in SUFFIXES {
+        if let Some(prefix) = lower.strip_suffix(suffix)
+            && matches!(prefix.as_bytes().last(), Some(b' ' | b'-'))
+        {
+            let cut = prefix.len() - 1;
+            let base = trimmed[..cut].trim_end_matches([' ', '-']);
+            if !base.is_empty() {
+                return base;
+            }
+        }
+    }
+    trimmed
 }
 
 /// `%APPDATA%\RustTaskManager` (created on demand).
@@ -397,5 +451,36 @@ impl Settings {
             let _ = std::fs::write(Self::path(), json);
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_trailing_font_weight_suffixes_safely() {
+        assert_eq!(
+            strip_font_weight_suffix("HarmonyOS Sans Light"),
+            "HarmonyOS Sans"
+        );
+        assert_eq!(
+            strip_font_weight_suffix("Microsoft YaHei UI Light"),
+            "Microsoft YaHei UI"
+        );
+        assert_eq!(strip_font_weight_suffix("MiSans-Regular"), "MiSans");
+        assert_eq!(
+            strip_font_weight_suffix("JetBrains Mono Extra Bold"),
+            "JetBrains Mono"
+        );
+        assert_eq!(
+            strip_font_weight_suffix("Microsoft YaHei UI"),
+            "Microsoft YaHei UI"
+        );
+        assert_eq!(
+            strip_font_weight_suffix("Segoe UI Variable Text"),
+            "Segoe UI Variable Text"
+        );
+        assert_eq!(strip_font_weight_suffix("Light"), "Light");
     }
 }

@@ -552,15 +552,13 @@ impl State {
 
                 rows.enabled = true;
                 rows.row(
-                    tr("Font"),
-                    Some(tr("Font family for the taskbar meter and interface. Defaults to Microsoft YaHei UI.")),
+                    tr("Regular font"),
+                    Some(tr("Font family for body text and taskbar labels. Defaults to Microsoft YaHei UI.")),
                     false,
                     |ui| {
-                        let current = if env.settings.font_family.trim().is_empty() {
-                            DEFAULT_FONT_FAMILY.to_string()
-                        } else {
-                            env.settings.font_family.clone()
-                        };
+                        let current =
+                            crate::taskbar::canonical_gdi_face(&env.settings.font_family)
+                                .to_string();
                         egui::ComboBox::from_id_salt("font-family")
                             .width(CONTROL_WIDTH)
                             .selected_text(&current)
@@ -586,10 +584,72 @@ impl State {
                 );
                 changed |= rows.choice(
                     "font-weight",
-                    tr("Font weight"),
+                    tr("Regular font weight"),
                     &mut env.settings.font_weight,
                     &FontWeight::ALL,
                     |w| tr(w.label()),
+                );
+                rows.row(
+                    tr("Bold font"),
+                    Some(tr("Font family for headings, emphasis, and taskbar values. Defaults to following the regular font.")),
+                    false,
+                    |ui| {
+                        let has_custom_bold = !env.settings.bold_font_family.trim().is_empty();
+                        let current_bold = if has_custom_bold {
+                            crate::taskbar::canonical_gdi_face(&env.settings.bold_font_family)
+                                .to_string()
+                        } else {
+                            tr("Same as regular font").to_string()
+                        };
+                        egui::ComboBox::from_id_salt("bold-font-family")
+                            .width(CONTROL_WIDTH)
+                            .selected_text(&current_bold)
+                            .height(260.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(!has_custom_bold, tr("Same as regular font"))
+                                    .clicked()
+                                {
+                                    env.settings.bold_font_family.clear();
+                                    changed = true;
+                                }
+                                for face in crate::taskbar::available_fonts() {
+                                    if ui
+                                        .selectable_label(
+                                            has_custom_bold
+                                                && current_bold.eq_ignore_ascii_case(face),
+                                            face,
+                                        )
+                                        .clicked()
+                                    {
+                                        env.settings.bold_font_family = face.clone();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        if has_custom_bold && ui.button(tr("Reset")).clicked() {
+                            env.settings.bold_font_family.clear();
+                            changed = true;
+                        }
+                    },
+                );
+                const BOLD_WEIGHT_OPTS: [Option<FontWeight>; 6] = [
+                    None,
+                    Some(FontWeight::Light),
+                    Some(FontWeight::Regular),
+                    Some(FontWeight::Medium),
+                    Some(FontWeight::Semibold),
+                    Some(FontWeight::Bold),
+                ];
+                changed |= rows.choice(
+                    "bold-font-weight",
+                    tr("Bold font weight"),
+                    &mut env.settings.bold_font_weight,
+                    &BOLD_WEIGHT_OPTS,
+                    |w| match w {
+                        None => tr("Auto"),
+                        Some(weight) => tr(weight.label()),
+                    },
                 );
                 rows.enabled = taskbar_on;
                 rows.row(tr("Font size"), None, false, |ui| {
