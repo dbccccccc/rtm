@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+Fixed
+- Fixed the taskbar status bar freezing on its initial frame instead of refreshing live metrics every tick (`UpdateLayeredWindow` now always supplies `psize` and `pptDst` alongside `hdcSrc` so DWM commits every updated frame without flicker).
+- Switching `Update speed` (or unpausing) now recomputes the sampler wait deadline immediately so both the main window and taskbar status bar inherit the new cadence right away.
+
 ## 0.6.0
 
 Added
