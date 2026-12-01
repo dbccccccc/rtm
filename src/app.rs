@@ -133,7 +133,7 @@ pub struct App {
     /// Fonts for Chinese / Japanese / Korean text are loaded the first time such text shows up.
     cjk_loaded: u8,
     cjk_checked: u64,
-    loaded_font: (String, FontWeight),
+    loaded_font: (String, FontWeight, String, Option<FontWeight>),
 }
 
 /// Start-up overrides from the command line.
@@ -227,7 +227,7 @@ impl App {
         } else {
             theme::SCRIPT_HAN_KANA
         };
-        theme::install_fonts(ctx, ui_scripts, &settings.font_family, settings.font_weight);
+        theme::install_fonts(ctx, ui_scripts, &settings);
         theme::apply(ctx, theme_override.unwrap_or(settings.theme));
 
         // The tray and a second instance need our window handle to show / hide the window.
@@ -267,7 +267,12 @@ impl App {
         });
         let (jobs_tx, jobs_rx) = channel();
         let (update_tx, update_rx) = channel();
-        let loaded_font = (settings.font_family.clone(), settings.font_weight);
+        let loaded_font = (
+            settings.font_family.clone(),
+            settings.font_weight,
+            settings.bold_font_family.clone(),
+            settings.bold_font_weight,
+        );
         Self {
             shared,
             sampler_thread: Some(handle),
@@ -489,7 +494,9 @@ impl App {
         crate::i18n::set_language(self.settings.language);
         let lang_changed = crate::i18n::lang() != language_before;
         let font_changed = self.loaded_font.0 != self.settings.font_family
-            || self.loaded_font.1 != self.settings.font_weight;
+            || self.loaded_font.1 != self.settings.font_weight
+            || self.loaded_font.2 != self.settings.bold_font_family
+            || self.loaded_font.3 != self.settings.bold_font_weight;
         if lang_changed {
             if crate::i18n::lang() != crate::i18n::Lang::En {
                 self.cjk_loaded |= theme::SCRIPT_HAN_KANA;
@@ -499,13 +506,13 @@ impl App {
             self.procs.invalidate();
         }
         if lang_changed || font_changed {
-            theme::install_fonts(
-                ctx,
-                self.cjk_loaded,
-                &self.settings.font_family,
+            theme::install_fonts(ctx, self.cjk_loaded, &self.settings);
+            self.loaded_font = (
+                self.settings.font_family.clone(),
                 self.settings.font_weight,
+                self.settings.bold_font_family.clone(),
+                self.settings.bold_font_weight,
             );
-            self.loaded_font = (self.settings.font_family.clone(), self.settings.font_weight);
         }
         theme::apply(ctx, self.settings.theme);
         self.shared.set_speed(
@@ -1562,12 +1569,7 @@ impl eframe::App for App {
             let needed = theme::scripts_needed(&snap);
             if needed & !self.cjk_loaded != 0 {
                 self.cjk_loaded |= needed;
-                theme::install_fonts(
-                    &ctx,
-                    self.cjk_loaded,
-                    &self.settings.font_family,
-                    self.settings.font_weight,
-                );
+                theme::install_fonts(&ctx, self.cjk_loaded, &self.settings);
             }
         }
 

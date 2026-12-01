@@ -4,7 +4,9 @@
 //! hue, in graphs and in the heat-shaded table columns). The five hues and their order were
 //! checked for colour-vision-deficiency separation on both surfaces.
 
-use crate::settings::{DEFAULT_FONT_FAMILY, FontWeight, ThemePref};
+use crate::settings::{
+    DEFAULT_FONT_FAMILY, FontWeight, Settings, ThemePref, strip_font_weight_suffix,
+};
 use eframe::egui::{self, Color32, FontFamily, FontId, Stroke, TextStyle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -195,9 +197,58 @@ fn font_file(path: &std::path::Path) -> Option<&'static [u8]> {
     Some(bytes)
 }
 
-/// Regular and bold font files for Chinese / Japanese text, best choice first.
-fn han_kana_fonts() -> (&'static [&'static str], &'static [&'static str]) {
+/// Effective visual weight tier used to keep CJK fallback faces aligned with the primary font.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WeightTier {
+    Light,
+    Regular,
+    Bold,
+}
+
+impl WeightTier {
+    fn default_pair(weight: FontWeight) -> (Self, Self) {
+        match weight {
+            FontWeight::Light => (Self::Light, Self::Regular),
+            FontWeight::Regular | FontWeight::Medium => (Self::Regular, Self::Bold),
+            FontWeight::Semibold | FontWeight::Bold => (Self::Bold, Self::Bold),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FontFile {
+    path: PathBuf,
+    /// Face index inside a `.ttc` font collection (`0` for standalone `.ttf`/`.otf`).
+    index: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ResolvedFont {
+    regular: Option<FontFile>,
+    strong: Option<FontFile>,
+    regular_tier: WeightTier,
+    strong_tier: WeightTier,
+}
+
+/// Validate a requested `.ttc` face index against the font collection header; returns `0` if the
+/// file is not a TTC or the index is out of range.
+fn ttc_face_index(bytes: &[u8], requested: u32) -> u32 {
+    if requested == 0 {
+        return 0;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"ttcf" {
+        let count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if requested < count {
+            return requested;
+        }
+    }
+    0
+}
+
+/// Font files for Chinese / Japanese text matching a target visual weight tier.
+fn han_kana_fonts(tier: WeightTier) -> &'static [&'static str] {
     use crate::i18n::Lang;
+    const SIMPLIFIED_LIGHT: &[&str] = &["msyhl.ttc", "msyh.ttc", "YuGothL.ttc", "simsun.ttc"];
     const SIMPLIFIED: &[&str] = &[
         "msyh.ttc",
         "simsun.ttc",
@@ -207,6 +258,7 @@ fn han_kana_fonts() -> (&'static [&'static str], &'static [&'static str]) {
         "msgothic.ttc",
     ];
     const SIMPLIFIED_BOLD: &[&str] = &["msyhbd.ttc", "msjhbd.ttc", "YuGothB.ttc", "meiryob.ttc"];
+    const TRADITIONAL_LIGHT: &[&str] = &["msjhl.ttc", "msjh.ttc", "msyhl.ttc", "msyh.ttc"];
     const TRADITIONAL: &[&str] = &[
         "msjh.ttc",
         "mingliu.ttc",
@@ -216,6 +268,7 @@ fn han_kana_fonts() -> (&'static [&'static str], &'static [&'static str]) {
         "simsun.ttc",
     ];
     const TRADITIONAL_BOLD: &[&str] = &["msjhbd.ttc", "msyhbd.ttc", "YuGothB.ttc", "meiryob.ttc"];
+    const JAPANESE_LIGHT: &[&str] = &["YuGothL.ttc", "YuGothR.ttc", "YuGothM.ttc", "meiryo.ttc"];
     const JAPANESE: &[&str] = &[
         "YuGothM.ttc",
         "meiryo.ttc",
@@ -230,11 +283,40 @@ fn han_kana_fonts() -> (&'static [&'static str], &'static [&'static str]) {
     // regional form a character is drawn in. The interface language wins; an English interface
     // follows the system's own language so that file and window names look native.
     let acp = unsafe { windows::Win32::Globalization::GetACP() };
-    match (crate::i18n::lang(), acp) {
-        (Lang::Ja, _) | (Lang::En, 932) => (JAPANESE, JAPANESE_BOLD),
-        (Lang::ZhCn, _) => (SIMPLIFIED, SIMPLIFIED_BOLD),
-        (Lang::En, 950) => (TRADITIONAL, TRADITIONAL_BOLD),
-        (Lang::En, _) => (SIMPLIFIED, SIMPLIFIED_BOLD),
+    let (light, reg, bold) = match (crate::i18n::lang(), acp) {
+        (Lang::Ja, _) | (Lang::En, 932) => (JAPANESE_LIGHT, JAPANESE, JAPANESE_BOLD),
+        (Lang::ZhCn, _) => (SIMPLIFIED_LIGHT, SIMPLIFIED, SIMPLIFIED_BOLD),
+        (Lang::En, 950) => (TRADITIONAL_LIGHT, TRADITIONAL, TRADITIONAL_BOLD),
+        (Lang::En, _) => (SIMPLIFIED_LIGHT, SIMPLIFIED, SIMPLIFIED_BOLD),
+    };
+    match tier {
+        WeightTier::Light => light,
+        WeightTier::Regular => reg,
+        WeightTier::Bold => bold,
+    }
+}
+
+fn yahei_fallback_files(tier: WeightTier) -> &'static [&'static str] {
+    match tier {
+        WeightTier::Light => &["msyhl.ttc", "msyh.ttc"],
+        WeightTier::Regular => &["msyh.ttc"],
+        WeightTier::Bold => &["msyhbd.ttc", "msyh.ttc"],
+    }
+}
+
+fn segoe_fallback_files(tier: WeightTier) -> &'static [&'static str] {
+    match tier {
+        WeightTier::Light => &["segoeuil.ttf", "segoeui.ttf"],
+        WeightTier::Regular => &["segoeui.ttf"],
+        WeightTier::Bold => &["seguisb.ttf", "segoeuib.ttf", "segoeui.ttf"],
+    }
+}
+
+fn hangul_fallback_files(tier: WeightTier) -> &'static [&'static str] {
+    match tier {
+        WeightTier::Light => &["malgunsl.ttf", "malgun.ttf", "gulim.ttc"],
+        WeightTier::Regular => &["malgun.ttf", "gulim.ttc"],
+        WeightTier::Bold => &["malgunbd.ttf", "malgun.ttf", "gulim.ttc"],
     }
 }
 
@@ -279,128 +361,365 @@ fn registry_fonts(dir: &Path) -> &'static [(String, PathBuf)] {
     })
 }
 
-/// Resolve regular & strong font file paths for a Windows font family + weight.
-fn resolve_custom_font(
-    dir: &Path,
-    family: &str,
-    weight: FontWeight,
-) -> (Option<PathBuf>, Option<PathBuf>) {
-    let f = family.trim();
-    let lower = if f.is_empty() {
-        DEFAULT_FONT_FAMILY.to_ascii_lowercase()
-    } else {
-        f.to_ascii_lowercase()
-    };
+#[derive(Default)]
+struct FamilyFiles {
+    light: Option<FontFile>,
+    regular: Option<FontFile>,
+    medium: Option<FontFile>,
+    semibold: Option<FontFile>,
+    bold: Option<FontFile>,
+}
 
-    let existing = |names: &[&str]| -> Option<PathBuf> {
-        names.iter().map(|n| dir.join(n)).find(|p| p.is_file())
-    };
-
-    // Fast paths for the most common Windows UI families.
-    if lower == "microsoft yahei ui" || lower == "microsoft yahei" || lower == "微软雅黑" {
-        return match weight {
-            FontWeight::Light => (
-                existing(&["msyhl.ttc", "msyh.ttc"]),
-                existing(&["msyh.ttc", "msyhbd.ttc"]),
-            ),
-            FontWeight::Regular | FontWeight::Medium => (
-                existing(&["msyh.ttc"]),
-                existing(&["msyhbd.ttc", "msyh.ttc"]),
-            ),
-            FontWeight::Semibold | FontWeight::Bold => (
-                existing(&["msyhbd.ttc", "msyh.ttc"]),
-                existing(&["msyhbd.ttc"]),
-            ),
-        };
+impl FamilyFiles {
+    fn is_empty(&self) -> bool {
+        self.light.is_none()
+            && self.regular.is_none()
+            && self.medium.is_none()
+            && self.semibold.is_none()
+            && self.bold.is_none()
     }
-    if lower == "segoe ui" {
-        return match weight {
-            FontWeight::Light => (
-                existing(&["segoeuil.ttf", "segoeui.ttf"]),
-                existing(&["segoeui.ttf", "seguisb.ttf"]),
-            ),
-            FontWeight::Regular => (
-                existing(&["segoeui.ttf"]),
-                existing(&["seguisb.ttf", "segoeuib.ttf"]),
-            ),
-            FontWeight::Medium => (
-                existing(&["segoeui.ttf"]),
-                existing(&["seguisb.ttf", "segoeuib.ttf"]),
-            ),
-            FontWeight::Semibold => (
-                existing(&["seguisb.ttf", "segoeui.ttf"]),
-                existing(&["segoeuib.ttf", "seguisb.ttf"]),
-            ),
-            FontWeight::Bold => (
-                existing(&["segoeuib.ttf", "seguisb.ttf"]),
-                existing(&["segoeuib.ttf"]),
-            ),
-        };
-    }
+}
 
-    // General registry lookup for any installed Windows TrueType / OpenType font.
-    let entries = registry_fonts(dir);
-    let mut reg_path: Option<PathBuf> = None;
-    let mut light_path: Option<PathBuf> = None;
-    let mut semi_path: Option<PathBuf> = None;
-    let mut bold_path: Option<PathBuf> = None;
-
+fn lookup_registry_family(entries: &[(String, PathBuf)], target: &str) -> FamilyFiles {
+    let mut out = FamilyFiles::default();
+    let mut thin_fallback: Option<FontFile> = None;
+    let mut black_fallback: Option<FontFile> = None;
     for (title, path) in entries {
-        for part in title.split('&').map(str::trim) {
-            if part == lower {
-                if reg_path.is_none() {
-                    reg_path = Some(path.clone());
+        let is_ttc = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ttc"));
+        for (part_idx, part) in title.split('&').map(str::trim).enumerate() {
+            let file = || FontFile {
+                path: path.clone(),
+                index: if is_ttc { part_idx as u32 } else { 0 },
+            };
+            if part == target {
+                if out.regular.is_none() {
+                    out.regular = Some(file());
                 }
-            } else if let Some(rest) = part.strip_prefix(&lower)
-                && rest.starts_with(' ')
+            } else if let Some(rest) = part.strip_prefix(target)
+                && matches!(rest.as_bytes().first(), Some(b' ' | b'-'))
             {
-                let suffix = rest.trim();
+                let suffix = rest[1..].trim();
                 if suffix.contains("italic") || suffix.contains("oblique") {
                     continue;
                 }
-                if suffix == "regular" && reg_path.is_none() {
-                    reg_path = Some(path.clone());
-                } else if (suffix.contains("light") || suffix.contains("thin"))
-                    && light_path.is_none()
+                if (suffix == "regular" || suffix == "normal" || suffix == "book")
+                    && out.regular.is_none()
                 {
-                    light_path = Some(path.clone());
-                } else if (suffix.contains("semibold") || suffix.contains("medium"))
-                    && semi_path.is_none()
+                    out.regular = Some(file());
+                } else if suffix.contains("light") && out.light.is_none() {
+                    out.light = Some(file());
+                } else if suffix.contains("thin") && thin_fallback.is_none() {
+                    thin_fallback = Some(file());
+                } else if (suffix.contains("semibold")
+                    || suffix.contains("semi bold")
+                    || suffix.contains("demibold")
+                    || suffix.contains("demi bold"))
+                    && out.semibold.is_none()
                 {
-                    semi_path = Some(path.clone());
-                } else if suffix.contains("bold") && bold_path.is_none() {
-                    bold_path = Some(path.clone());
+                    out.semibold = Some(file());
+                } else if suffix.contains("medium") && out.medium.is_none() {
+                    out.medium = Some(file());
+                } else if suffix.contains("bold") && out.bold.is_none() {
+                    out.bold = Some(file());
+                } else if (suffix.contains("black") || suffix.contains("heavy"))
+                    && black_fallback.is_none()
+                {
+                    black_fallback = Some(file());
                 }
             }
         }
     }
-
-    let primary = match weight {
-        FontWeight::Light => light_path.clone().or_else(|| reg_path.clone()),
-        FontWeight::Regular => reg_path.clone(),
-        FontWeight::Medium => semi_path.clone().or_else(|| reg_path.clone()),
-        FontWeight::Semibold => semi_path
-            .clone()
-            .or_else(|| bold_path.clone())
-            .or_else(|| reg_path.clone()),
-        FontWeight::Bold => bold_path
-            .clone()
-            .or_else(|| semi_path.clone())
-            .or_else(|| reg_path.clone()),
-    };
-    let strong = match weight {
-        FontWeight::Light => reg_path.or(semi_path).or(bold_path),
-        FontWeight::Regular | FontWeight::Medium => semi_path.or(bold_path).or(reg_path),
-        FontWeight::Semibold | FontWeight::Bold => bold_path.or(semi_path).or(reg_path),
-    };
-    (primary, strong)
+    if out.light.is_none() {
+        out.light = thin_fallback;
+    }
+    if out.bold.is_none() {
+        out.bold = black_fallback;
+    }
+    out
 }
 
-/// Install the user's preferred Windows UI typeface (default: Microsoft YaHei) with CJK and
-/// egui fallback fonts.
+fn pick_first(candidates: &[(&Option<FontFile>, WeightTier)]) -> Option<(FontFile, WeightTier)> {
+    for &(slot, tier) in candidates {
+        if let Some(f) = slot {
+            return Some((f.clone(), tier));
+        }
+    }
+    None
+}
+
+fn resolve_from_entries(
+    entries: &[(String, PathBuf)],
+    family: &str,
+    weight: FontWeight,
+) -> ResolvedFont {
+    let f = family.trim();
+    let lower = f.to_ascii_lowercase();
+    let base_lower = strip_font_weight_suffix(f).to_ascii_lowercase();
+
+    let mut fam = lookup_registry_family(entries, &base_lower);
+    if fam.is_empty() && base_lower != lower {
+        fam = lookup_registry_family(entries, &lower);
+    }
+
+    let (default_reg_tier, default_strong_tier) = WeightTier::default_pair(weight);
+    let reg = match weight {
+        FontWeight::Light => pick_first(&[
+            (&fam.light, WeightTier::Light),
+            (&fam.regular, WeightTier::Regular),
+            (&fam.medium, WeightTier::Regular),
+            (&fam.semibold, WeightTier::Bold),
+            (&fam.bold, WeightTier::Bold),
+        ]),
+        FontWeight::Regular => pick_first(&[
+            (&fam.regular, WeightTier::Regular),
+            (&fam.medium, WeightTier::Regular),
+            (&fam.light, WeightTier::Light),
+            (&fam.semibold, WeightTier::Bold),
+            (&fam.bold, WeightTier::Bold),
+        ]),
+        FontWeight::Medium => pick_first(&[
+            (&fam.medium, WeightTier::Regular),
+            (&fam.regular, WeightTier::Regular),
+            (&fam.semibold, WeightTier::Bold),
+            (&fam.bold, WeightTier::Bold),
+            (&fam.light, WeightTier::Light),
+        ]),
+        FontWeight::Semibold => pick_first(&[
+            (&fam.semibold, WeightTier::Bold),
+            (&fam.bold, WeightTier::Bold),
+            (&fam.medium, WeightTier::Regular),
+            (&fam.regular, WeightTier::Regular),
+            (&fam.light, WeightTier::Light),
+        ]),
+        FontWeight::Bold => pick_first(&[
+            (&fam.bold, WeightTier::Bold),
+            (&fam.semibold, WeightTier::Bold),
+            (&fam.medium, WeightTier::Regular),
+            (&fam.regular, WeightTier::Regular),
+            (&fam.light, WeightTier::Light),
+        ]),
+    };
+    let strong = match weight {
+        FontWeight::Light => pick_first(&[
+            (&fam.regular, WeightTier::Regular),
+            (&fam.medium, WeightTier::Regular),
+            (&fam.semibold, WeightTier::Bold),
+            (&fam.bold, WeightTier::Bold),
+            (&fam.light, WeightTier::Light),
+        ]),
+        FontWeight::Regular | FontWeight::Medium => pick_first(&[
+            (&fam.semibold, WeightTier::Bold),
+            (&fam.bold, WeightTier::Bold),
+            (&fam.medium, WeightTier::Regular),
+            (&fam.regular, WeightTier::Regular),
+            (&fam.light, WeightTier::Light),
+        ]),
+        FontWeight::Semibold | FontWeight::Bold => pick_first(&[
+            (&fam.bold, WeightTier::Bold),
+            (&fam.semibold, WeightTier::Bold),
+            (&fam.medium, WeightTier::Regular),
+            (&fam.regular, WeightTier::Regular),
+            (&fam.light, WeightTier::Light),
+        ]),
+    };
+
+    ResolvedFont {
+        regular_tier: reg.as_ref().map_or(default_reg_tier, |(_, t)| *t),
+        strong_tier: strong.as_ref().map_or(default_strong_tier, |(_, t)| *t),
+        regular: reg.map(|(f, _)| f),
+        strong: strong.map(|(f, _)| f),
+    }
+}
+
+/// Resolve regular & strong font files (and their effective visual weight tiers) for a Windows
+/// font family + weight.
+fn resolve_custom_font(dir: &Path, family: &str, weight: FontWeight) -> ResolvedFont {
+    let f = family.trim();
+    let effective = if f.is_empty() { DEFAULT_FONT_FAMILY } else { f };
+    let base_lower = strip_font_weight_suffix(effective).to_ascii_lowercase();
+
+    let existing = |names: &[(&str, WeightTier)], index: u32| -> Option<(FontFile, WeightTier)> {
+        names.iter().find_map(|&(name, tier)| {
+            let p = dir.join(name);
+            p.is_file().then_some((FontFile { path: p, index }, tier))
+        })
+    };
+
+    // Fast paths for the most common Windows UI families (also catches weight-suffixed names like
+    // "Microsoft YaHei UI Light" or "Segoe UI Semibold").
+    if base_lower == "microsoft yahei ui"
+        || base_lower == "microsoft yahei"
+        || base_lower == "微软雅黑"
+    {
+        // In msyh*.ttc, face 0 is "Microsoft YaHei" and face 1 is "Microsoft YaHei UI".
+        let idx = u32::from(base_lower == "microsoft yahei ui");
+        let (default_reg_tier, default_strong_tier) = WeightTier::default_pair(weight);
+        let (reg, strong) = match weight {
+            FontWeight::Light => (
+                existing(
+                    &[
+                        ("msyhl.ttc", WeightTier::Light),
+                        ("msyh.ttc", WeightTier::Regular),
+                    ],
+                    idx,
+                ),
+                existing(
+                    &[
+                        ("msyh.ttc", WeightTier::Regular),
+                        ("msyhbd.ttc", WeightTier::Bold),
+                    ],
+                    idx,
+                ),
+            ),
+            FontWeight::Regular | FontWeight::Medium => (
+                existing(&[("msyh.ttc", WeightTier::Regular)], idx),
+                existing(
+                    &[
+                        ("msyhbd.ttc", WeightTier::Bold),
+                        ("msyh.ttc", WeightTier::Regular),
+                    ],
+                    idx,
+                ),
+            ),
+            FontWeight::Semibold | FontWeight::Bold => (
+                existing(
+                    &[
+                        ("msyhbd.ttc", WeightTier::Bold),
+                        ("msyh.ttc", WeightTier::Regular),
+                    ],
+                    idx,
+                ),
+                existing(
+                    &[
+                        ("msyhbd.ttc", WeightTier::Bold),
+                        ("msyh.ttc", WeightTier::Regular),
+                    ],
+                    idx,
+                ),
+            ),
+        };
+        return ResolvedFont {
+            regular_tier: reg.as_ref().map_or(default_reg_tier, |(_, t)| *t),
+            strong_tier: strong.as_ref().map_or(default_strong_tier, |(_, t)| *t),
+            regular: reg.map(|(f, _)| f),
+            strong: strong.map(|(f, _)| f),
+        };
+    }
+    if base_lower == "segoe ui" {
+        let (default_reg_tier, default_strong_tier) = WeightTier::default_pair(weight);
+        let (reg, strong) = match weight {
+            FontWeight::Light => (
+                existing(
+                    &[
+                        ("segoeuil.ttf", WeightTier::Light),
+                        ("segoeui.ttf", WeightTier::Regular),
+                    ],
+                    0,
+                ),
+                existing(
+                    &[
+                        ("segoeui.ttf", WeightTier::Regular),
+                        ("seguisb.ttf", WeightTier::Bold),
+                    ],
+                    0,
+                ),
+            ),
+            FontWeight::Regular | FontWeight::Medium => (
+                existing(&[("segoeui.ttf", WeightTier::Regular)], 0),
+                existing(
+                    &[
+                        ("seguisb.ttf", WeightTier::Bold),
+                        ("segoeuib.ttf", WeightTier::Bold),
+                        ("segoeui.ttf", WeightTier::Regular),
+                    ],
+                    0,
+                ),
+            ),
+            FontWeight::Semibold => (
+                existing(
+                    &[
+                        ("seguisb.ttf", WeightTier::Bold),
+                        ("segoeui.ttf", WeightTier::Regular),
+                    ],
+                    0,
+                ),
+                existing(
+                    &[
+                        ("segoeuib.ttf", WeightTier::Bold),
+                        ("seguisb.ttf", WeightTier::Bold),
+                    ],
+                    0,
+                ),
+            ),
+            FontWeight::Bold => (
+                existing(
+                    &[
+                        ("segoeuib.ttf", WeightTier::Bold),
+                        ("seguisb.ttf", WeightTier::Bold),
+                    ],
+                    0,
+                ),
+                existing(
+                    &[
+                        ("segoeuib.ttf", WeightTier::Bold),
+                        ("seguisb.ttf", WeightTier::Bold),
+                    ],
+                    0,
+                ),
+            ),
+        };
+        return ResolvedFont {
+            regular_tier: reg.as_ref().map_or(default_reg_tier, |(_, t)| *t),
+            strong_tier: strong.as_ref().map_or(default_strong_tier, |(_, t)| *t),
+            regular: reg.map(|(f, _)| f),
+            strong: strong.map(|(f, _)| f),
+        };
+    }
+
+    // General registry lookup for any installed Windows TrueType / OpenType font.
+    resolve_from_entries(registry_fonts(dir), effective, weight)
+}
+
+fn resolve_font_pair(
+    dir: &Path,
+    regular_family: &str,
+    regular_weight: FontWeight,
+    bold_family: &str,
+    bold_weight: Option<FontWeight>,
+) -> ResolvedFont {
+    let reg = resolve_custom_font(dir, regular_family, regular_weight);
+    let custom_bold_family = bold_family.trim();
+    if custom_bold_family.is_empty() && bold_weight.is_none() {
+        return reg;
+    }
+    let target_bold_family = if custom_bold_family.is_empty() {
+        regular_family
+    } else {
+        custom_bold_family
+    };
+    let (strong, strong_tier) = if let Some(bw) = bold_weight {
+        let explicit = resolve_custom_font(dir, target_bold_family, bw);
+        (explicit.regular, explicit.regular_tier)
+    } else {
+        let derived = resolve_custom_font(dir, target_bold_family, regular_weight);
+        (derived.strong, derived.strong_tier)
+    };
+    ResolvedFont {
+        regular: reg.regular,
+        strong,
+        regular_tier: reg.regular_tier,
+        strong_tier,
+    }
+}
+
+/// Install the user's preferred Windows UI regular & bold typefaces (default: Microsoft YaHei UI)
+/// with weight-aligned CJK and egui fallback fonts.
 ///
 /// `scripts` adds system fonts for Chinese / Japanese (and / or Korean) text when needed.
-pub fn install_fonts(ctx: &egui::Context, scripts: u8, font_family: &str, weight: FontWeight) {
+pub fn install_fonts(ctx: &egui::Context, scripts: u8, settings: &Settings) {
     let mut fonts = egui::FontDefinitions::default();
     let dir = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()))
         .join("Fonts");
@@ -410,22 +729,22 @@ pub fn install_fonts(ctx: &egui::Context, scripts: u8, font_family: &str, weight
         .cloned()
         .unwrap_or_default();
 
-    let add_path = |fonts: &mut egui::FontDefinitions, key: &str, path: &Path| -> bool {
-        if let Some(bytes) = font_file(path) {
-            fonts.font_data.insert(
-                key.to_string(),
-                Arc::new(egui::FontData::from_static(bytes)),
-            );
-            true
-        } else {
-            false
-        }
-    };
+    let add_font =
+        |fonts: &mut egui::FontDefinitions, key: &str, path: &Path, index: u32| -> bool {
+            if let Some(bytes) = font_file(path) {
+                let mut data = egui::FontData::from_static(bytes);
+                data.index = ttc_face_index(bytes, index);
+                fonts.font_data.insert(key.to_string(), Arc::new(data));
+                true
+            } else {
+                false
+            }
+        };
 
     // Registers the first of `files` that exists under `key`; true when one was found.
-    let add = |fonts: &mut egui::FontDefinitions, key: &str, files: &[&str]| -> bool {
+    let add = |fonts: &mut egui::FontDefinitions, key: &str, files: &[&str], index: u32| -> bool {
         for file in files {
-            if add_path(fonts, key, &dir.join(file)) {
+            if add_font(fonts, key, &dir.join(file), index) {
                 return true;
             }
         }
@@ -435,53 +754,123 @@ pub fn install_fonts(ctx: &egui::Context, scripts: u8, font_family: &str, weight
     let mut regular: Vec<String> = Vec::new();
     let mut strong: Vec<String> = Vec::new();
 
-    let (primary_path, strong_path) = resolve_custom_font(&dir, font_family, weight);
-    if let Some(path) = strong_path.as_deref()
-        && add_path(&mut fonts, "primary-strong", path)
+    let resolved = resolve_font_pair(
+        &dir,
+        &settings.font_family,
+        settings.font_weight,
+        &settings.bold_font_family,
+        settings.bold_font_weight,
+    );
+    let same_primary = resolved.regular.is_some() && resolved.regular == resolved.strong;
+    if let Some(f) = resolved.regular.as_ref()
+        && add_font(&mut fonts, "primary-regular", &f.path, f.index)
+    {
+        regular.push("primary-regular".into());
+        if same_primary {
+            strong.push("primary-regular".into());
+        }
+    }
+    if !same_primary
+        && let Some(f) = resolved.strong.as_ref()
+        && add_font(&mut fonts, "primary-strong", &f.path, f.index)
     {
         strong.push("primary-strong".into());
     }
-    if let Some(path) = primary_path.as_deref()
-        && add_path(&mut fonts, "primary-regular", path)
-    {
-        regular.push("primary-regular".into());
+    if !same_primary && regular.iter().any(|k| k == "primary-regular") {
+        // Keep primary-regular behind primary-strong in case strong lacks a rare glyph.
         strong.push("primary-regular".into());
     }
 
-    // Default Windows fallback: Microsoft YaHei first, then Segoe UI.
-    if add(&mut fonts, "yahei-bold", &["msyhbd.ttc"]) {
-        strong.push("yahei-bold".into());
+    // Weight-aligned Windows fallback chain: CJK and Latin fallbacks match the actual visual
+    // weight tier of `regular` and `strong` so mixed Latin+CJK strings never split into thin
+    // Latin + heavy Bold CJK (or vice versa).
+    if add(
+        &mut fonts,
+        "yahei-regular",
+        yahei_fallback_files(resolved.regular_tier),
+        1,
+    ) {
+        regular.push("yahei-regular".into());
     }
-    if add(&mut fonts, "yahei", &["msyh.ttc"]) {
-        regular.push("yahei".into());
-        strong.push("yahei".into());
-    }
-    if add(&mut fonts, "segoe-ui-semibold", &["seguisb.ttf"]) {
-        strong.push("segoe-ui-semibold".into());
-    }
-    if add(&mut fonts, "segoe-ui", &["segoeui.ttf"]) {
-        regular.push("segoe-ui".into());
-        strong.push("segoe-ui".into());
-    }
-    if scripts & SCRIPT_HAN_KANA != 0 {
-        let (files, bold_files) = han_kana_fonts();
-        if add(&mut fonts, "cjk-bold", bold_files) {
-            strong.push("cjk-bold".into());
+    if resolved.strong_tier == resolved.regular_tier {
+        if fonts.font_data.contains_key("yahei-regular") {
+            strong.push("yahei-regular".into());
         }
-        if add(&mut fonts, "cjk", files) {
-            regular.push("cjk".into());
-            strong.push("cjk".into());
+    } else if add(
+        &mut fonts,
+        "yahei-strong",
+        yahei_fallback_files(resolved.strong_tier),
+        1,
+    ) {
+        strong.push("yahei-strong".into());
+    }
+
+    if add(
+        &mut fonts,
+        "segoe-regular",
+        segoe_fallback_files(resolved.regular_tier),
+        0,
+    ) {
+        regular.push("segoe-regular".into());
+    }
+    if resolved.strong_tier == resolved.regular_tier {
+        if fonts.font_data.contains_key("segoe-regular") {
+            strong.push("segoe-regular".into());
+        }
+    } else if add(
+        &mut fonts,
+        "segoe-strong",
+        segoe_fallback_files(resolved.strong_tier),
+        0,
+    ) {
+        strong.push("segoe-strong".into());
+    }
+
+    if scripts & SCRIPT_HAN_KANA != 0 {
+        if add(
+            &mut fonts,
+            "cjk-regular",
+            han_kana_fonts(resolved.regular_tier),
+            0,
+        ) {
+            regular.push("cjk-regular".into());
+        }
+        if resolved.strong_tier == resolved.regular_tier {
+            if fonts.font_data.contains_key("cjk-regular") {
+                strong.push("cjk-regular".into());
+            }
+        } else if add(
+            &mut fonts,
+            "cjk-strong",
+            han_kana_fonts(resolved.strong_tier),
+            0,
+        ) {
+            strong.push("cjk-strong".into());
         }
     }
     if scripts & SCRIPT_HANGUL != 0 {
-        if add(&mut fonts, "hangul-bold", &["malgunbd.ttf"]) {
-            strong.push("hangul-bold".into());
+        if add(
+            &mut fonts,
+            "hangul-regular",
+            hangul_fallback_files(resolved.regular_tier),
+            0,
+        ) {
+            regular.push("hangul-regular".into());
         }
-        if add(&mut fonts, "hangul", &["malgun.ttf", "gulim.ttc"]) {
-            regular.push("hangul".into());
-            strong.push("hangul".into());
+        if resolved.strong_tier == resolved.regular_tier {
+            if fonts.font_data.contains_key("hangul-regular") {
+                strong.push("hangul-regular".into());
+            }
+        } else if add(
+            &mut fonts,
+            "hangul-strong",
+            hangul_fallback_files(resolved.strong_tier),
+            0,
+        ) {
+            strong.push("hangul-strong".into());
         }
     }
+
     for list in [&mut regular, &mut strong] {
         list.extend(fallback.iter().cloned());
     }
@@ -572,4 +961,122 @@ pub fn apply(ctx: &egui::Context, pref: ThemePref) {
         ThemePref::Light => egui::ThemePreference::Light,
         ThemePref::Dark => egui::ThemePreference::Dark,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entries() -> Vec<(String, PathBuf)> {
+        vec![
+            (
+                "harmonyos sans black".into(),
+                PathBuf::from("HarmonyOS_Sans_Black.ttf"),
+            ),
+            (
+                "harmonyos sans thin".into(),
+                PathBuf::from("HarmonyOS_Sans_Thin.ttf"),
+            ),
+            (
+                "harmonyos sans light".into(),
+                PathBuf::from("HarmonyOS_Sans_Light.ttf"),
+            ),
+            (
+                "harmonyos sans".into(),
+                PathBuf::from("HarmonyOS_Sans_Regular.ttf"),
+            ),
+            (
+                "harmonyos sans medium".into(),
+                PathBuf::from("HarmonyOS_Sans_Medium.ttf"),
+            ),
+            (
+                "harmonyos sans bold".into(),
+                PathBuf::from("HarmonyOS_Sans_Bold.ttf"),
+            ),
+            ("misans-regular".into(), PathBuf::from("MiSans-Regular.otf")),
+            (
+                "microsoft yahei & microsoft yahei ui".into(),
+                PathBuf::from("msyh.ttc"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn weight_suffixed_family_resolves_sibling_medium_and_bold() {
+        let entries = sample_entries();
+        let res = resolve_from_entries(&entries, "HarmonyOS Sans Light", FontWeight::Medium);
+        assert_eq!(
+            res.regular.as_ref().map(|f| f.path.as_path()),
+            Some(Path::new("HarmonyOS_Sans_Medium.ttf"))
+        );
+        assert_eq!(
+            res.strong.as_ref().map(|f| f.path.as_path()),
+            Some(Path::new("HarmonyOS_Sans_Bold.ttf"))
+        );
+        assert_eq!(res.regular_tier, WeightTier::Regular);
+        assert_eq!(res.strong_tier, WeightTier::Bold);
+    }
+
+    #[test]
+    fn light_weight_aligns_cjk_fallback_to_light_and_regular() {
+        let entries = sample_entries();
+        let res = resolve_from_entries(&entries, "HarmonyOS Sans", FontWeight::Light);
+        assert_eq!(
+            res.regular.as_ref().map(|f| f.path.as_path()),
+            Some(Path::new("HarmonyOS_Sans_Light.ttf"))
+        );
+        assert_eq!(
+            res.strong.as_ref().map(|f| f.path.as_path()),
+            Some(Path::new("HarmonyOS_Sans_Regular.ttf"))
+        );
+        assert_eq!(res.regular_tier, WeightTier::Light);
+        assert_eq!(res.strong_tier, WeightTier::Regular);
+        assert_eq!(yahei_fallback_files(res.regular_tier)[0], "msyhl.ttc");
+        assert_eq!(yahei_fallback_files(res.strong_tier)[0], "msyh.ttc");
+    }
+
+    #[test]
+    fn single_weight_hyphenated_font_keeps_strong_tier_regular() {
+        let entries = sample_entries();
+        let res = resolve_from_entries(&entries, "MiSans", FontWeight::Medium);
+        assert_eq!(
+            res.regular.as_ref().map(|f| f.path.as_path()),
+            Some(Path::new("MiSans-Regular.otf"))
+        );
+        assert_eq!(res.regular, res.strong);
+        assert_eq!(res.regular_tier, WeightTier::Regular);
+        // No bold face exists -> CJK fallback must stay Regular, never jump to Bold.
+        assert_eq!(res.strong_tier, WeightTier::Regular);
+    }
+
+    #[test]
+    fn ttc_face_index_is_selected_and_bounds_checked() {
+        let entries = sample_entries();
+        let ui = resolve_from_entries(&entries, "Microsoft YaHei UI", FontWeight::Regular);
+        let std = resolve_from_entries(&entries, "Microsoft YaHei", FontWeight::Regular);
+        assert_eq!(ui.regular.as_ref().map(|f| f.index), Some(1));
+        assert_eq!(std.regular.as_ref().map(|f| f.index), Some(0));
+
+        // Synthetic TTC header with 2 faces.
+        let hdr = [b't', b't', b'c', b'f', 0, 1, 0, 0, 0, 0, 0, 2];
+        assert_eq!(ttc_face_index(&hdr, 0), 0);
+        assert_eq!(ttc_face_index(&hdr, 1), 1);
+        assert_eq!(ttc_face_index(&hdr, 2), 0);
+        assert_eq!(ttc_face_index(b"not-a-ttc", 1), 0);
+    }
+
+    #[test]
+    fn custom_bold_family_and_weight_override_strong_face_independently() {
+        let dir = Path::new("C:\\Windows\\Fonts");
+        let res = resolve_font_pair(
+            dir,
+            "Segoe UI",
+            FontWeight::Light,
+            "Microsoft YaHei UI",
+            Some(FontWeight::Bold),
+        );
+        assert_eq!(res.regular_tier, WeightTier::Light);
+        assert_eq!(res.strong_tier, WeightTier::Bold);
+        assert_eq!(res.strong.as_ref().map(|f| f.index), Some(1));
+    }
 }
