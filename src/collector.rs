@@ -697,17 +697,19 @@ fn run(shared: Arc<Shared>, on_update: impl Fn()) {
         }
 
         // Sleep until the next tick, or until the UI asks for something.
-        let deadline = started + Duration::from_millis(interval);
         let mut guard = shared.control.lock().unwrap();
+        let mut deadline = started + Duration::from_millis(guard.interval_ms.max(100));
         loop {
             if guard.refresh_now
                 || guard.refresh_lists
                 || guard.quit
                 || guard.reload_startup
                 || guard.clear_history
+                || (paused && !guard.paused)
             {
                 break;
             }
+            deadline = started + Duration::from_millis(guard.interval_ms.max(100));
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -716,7 +718,8 @@ fn run(shared: Arc<Shared>, on_update: impl Fn()) {
             guard = g;
         }
         // A list refresh between ticks must not shorten the sampling interval.
-        if !guard.refresh_now && !guard.quit && Instant::now() < deadline {
+        let resumed = paused && !guard.paused;
+        if !guard.refresh_now && !guard.quit && !resumed && Instant::now() < deadline {
             let relist_only = guard.refresh_lists || guard.reload_startup || guard.clear_history;
             if relist_only {
                 let reload = std::mem::take(&mut guard.reload_startup);
@@ -737,9 +740,10 @@ fn run(shared: Arc<Shared>, on_update: impl Fn()) {
                 // Finish the current interval.
                 let mut guard = shared.control.lock().unwrap();
                 loop {
-                    if guard.refresh_now || guard.quit {
+                    if guard.refresh_now || guard.quit || (paused && !guard.paused) {
                         break;
                     }
+                    let deadline = started + Duration::from_millis(guard.interval_ms.max(100));
                     let now = Instant::now();
                     if now >= deadline {
                         break;

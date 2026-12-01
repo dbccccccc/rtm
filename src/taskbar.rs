@@ -1170,8 +1170,7 @@ unsafe fn configure_layered_window(hwnd: HWND) {
 }
 
 /// Persistent DIB surface for flicker-free `UpdateLayeredWindow` presentation.
-/// Only reallocates its GDI bitmap when dimensions change and only passes `pptDst`/`psize` to
-/// `UpdateLayeredWindow` when position/size actually changed (or before first show).
+/// Only reallocates its GDI bitmap when dimensions change.
 struct LayeredSurface {
     dc: HDC,
     bmp: HBITMAP,
@@ -1179,8 +1178,6 @@ struct LayeredSurface {
     bits: *mut u8,
     w: usize,
     h: usize,
-    last_pos: Option<POINT>,
-    last_size: Option<(usize, usize)>,
 }
 
 impl LayeredSurface {
@@ -1197,8 +1194,6 @@ impl LayeredSurface {
                 bits: std::ptr::null_mut(),
                 w: 0,
                 h: 0,
-                last_pos: None,
-                last_size: None,
             })
         }
     }
@@ -1249,14 +1244,15 @@ impl LayeredSurface {
     }
 
     /// Push a premultiplied BGRA `Canvas` onto a `WS_EX_LAYERED` window.
-    unsafe fn present(&mut self, hwnd: HWND, canvas: &Canvas, pos: POINT, force_geom: bool) {
+    /// Always supplies `psize` alongside `hdcSrc` — Win32 skips updating the layered window's
+    /// surface pixels when `psize` is `None`.
+    /// Returns `true` if `UpdateLayeredWindow` succeeded.
+    unsafe fn present(&mut self, hwnd: HWND, canvas: &Canvas, pos: POINT) -> bool {
         unsafe {
             if !self.ensure_size(canvas.w, canvas.h) {
-                return;
+                return false;
             }
             std::ptr::copy_nonoverlapping(canvas.px.as_ptr(), self.bits, canvas.px.len());
-            let pos_changed = force_geom || self.last_pos != Some(pos);
-            let size_changed = force_geom || self.last_size != Some((canvas.w, canvas.h));
             let size = SIZE {
                 cx: canvas.w as i32,
                 cy: canvas.h as i32,
@@ -1268,26 +1264,18 @@ impl LayeredSurface {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let ok = UpdateLayeredWindow(
+            UpdateLayeredWindow(
                 hwnd,
                 None,
-                if pos_changed {
-                    Some(&pos as *const POINT)
-                } else {
-                    None
-                },
-                if size_changed { Some(&size) } else { None },
+                Some(&pos as *const POINT),
+                Some(&size),
                 Some(self.dc),
                 Some(&pt_src),
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
             )
-            .is_ok();
-            if ok {
-                self.last_pos = Some(pos);
-                self.last_size = Some((canvas.w, canvas.h));
-            }
+            .is_ok()
         }
     }
 }
@@ -2164,7 +2152,7 @@ impl State {
             }
             let need_show = !self.tip_shown;
             self.tip_surface
-                .present(self.tip_hwnd, &canvas, POINT { x: tx, y: ty }, need_show);
+                .present(self.tip_hwnd, &canvas, POINT { x: tx, y: ty });
             if need_show {
                 self.tip_shown = true;
                 let _ = SetWindowPos(
@@ -2289,8 +2277,7 @@ impl State {
 
         let need_show = !self.shown;
         unsafe {
-            self.bar_surface
-                .present(hwnd, &canvas, POINT { x, y }, need_show);
+            self.bar_surface.present(hwnd, &canvas, POINT { x, y });
             // UpdateLayeredWindow already positioned and sized the layered surface atomically;
             // only use SetWindowPos for Z-order / initial show, never for move/size or redraw.
             let need_zorder = force_zorder || need_show || !is_above(hwnd, geom.tray_hwnd);
@@ -2598,6 +2585,7 @@ unsafe extern "system" fn wnd_proc(
                         if light != state.light_theme {
                             state.light_theme = light;
                         }
+                        state.ingest_snapshot(hwnd);
                         state.sync_and_paint(hwnd, false);
                     }
                     TIMER_HOVER => {
@@ -3201,5 +3189,70 @@ mod tests {
             compute_bar_x(TaskbarDock::Left, bar, Some(notify), 300, -500, 1.0),
             2
         );
+    }
+
+    #[test]
+    fn layered_surface_present_succeeds_on_repeated_same_size_updates() {
+        unsafe {
+            let class = wide("RtmLayeredSurfaceTest");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tip_wnd_proc),
+                lpszClassName: pcwstr(&class),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                pcwstr(&class),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create hidden layered test window");
+            let mut surf = LayeredSurface::new().expect("create layered surface");
+            let mut canvas = Canvas::new(64, 32);
+            canvas.fill_rounded_rect(1.0, 1.0, 62.0, 30.0, 4.0, [20, 40, 80], 220);
+            let pos = POINT { x: 100, y: 100 };
+
+            assert!(
+                surf.present(hwnd, &canvas, pos),
+                "first present must succeed"
+            );
+            let first_bmp = surf.bmp;
+            // Subsequent tick at identical position & size (the normal live-refresh case).
+            canvas.fill_rounded_rect(8.0, 8.0, 20.0, 16.0, 2.0, [240, 180, 0], 255);
+            assert!(
+                surf.present(hwnd, &canvas, pos),
+                "repeated same-size present must succeed so live updates repaint"
+            );
+            assert_eq!(
+                surf.bmp, first_bmp,
+                "same-size update must reuse DIB bitmap"
+            );
+            let dib_bytes = std::slice::from_raw_parts(surf.bits, canvas.px.len());
+            assert_eq!(
+                dib_bytes,
+                canvas.px.as_slice(),
+                "DIB surface must reflect updated frame pixels"
+            );
+
+            // Resize reallocates the DIB cleanly and succeeds.
+            let mut wider = Canvas::new(96, 32);
+            wider.fill_rounded_rect(1.0, 1.0, 94.0, 30.0, 4.0, [10, 90, 60], 220);
+            assert!(
+                surf.present(hwnd, &wider, pos),
+                "resized present must succeed"
+            );
+            assert_eq!((surf.w, surf.h), (96, 32));
+
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
