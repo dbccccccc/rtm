@@ -18,6 +18,9 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $resolvedExe = (Resolve-Path $ExePath).Path
+
+# 0. Verify Windows runtime/import compatibility before packaging
+& (Join-Path $PSScriptRoot "verify-compat.ps1") -ExePath $resolvedExe
 $resolvedOut = if ([System.IO.Path]::IsPathRooted($OutDir)) {
     $OutDir
 } else {
