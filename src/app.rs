@@ -18,7 +18,8 @@ use crate::ui::{
 };
 use crate::updater::{self, CheckOutcome, ReleaseInfo};
 use eframe::egui::{
-    self, Align2, CornerRadius, FontId, Key, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Key, Rect, RichText, Sense, Shape, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -94,11 +95,17 @@ enum UpdatePhase {
 
 pub struct App {
     shared: Arc<Shared>,
+    snap: Arc<Snapshot>,
     sampler_thread: Option<std::thread::JoinHandle<()>>,
     settings: Settings,
+    /// Last non-paused update speed, restored when resuming from Paused.
+    last_active_speed: UpdateSpeed,
+    /// Temporarily freeze displayed snapshots while holding Ctrl.
+    ctrl_frozen: bool,
     tab: Tab,
     search: String,
     focus_search: bool,
+    move_search_cursor_end: bool,
     icons: IconCache,
     elevated: bool,
     toasts: Vec<Toast>,
@@ -281,12 +288,25 @@ impl App {
             settings.bold_font_family.clone(),
             settings.bold_font_weight,
         );
+        let snap = shared.snapshot();
+        let last_active_speed = if settings.update_speed == UpdateSpeed::Paused {
+            UpdateSpeed::Normal
+        } else {
+            settings.update_speed
+        };
+        let procs = processes::State::new(&settings.process_columns);
+        let details = details::State::new(&settings.details_columns);
+        let remind_takeover = settings.welcome_seen;
         Self {
             shared,
+            snap,
             sampler_thread: Some(handle),
+            last_active_speed,
+            ctrl_frozen: false,
             tab: start_tab,
             search: String::new(),
             focus_search: false,
+            move_search_cursor_end: false,
             icons: IconCache::new(ctx),
             elevated: process::is_elevated(),
             toasts: Vec::new(),
@@ -301,18 +321,18 @@ impl App {
             vitals: (0, Vec::new()),
             frames: 0,
             frames_at: (Instant::now(), 0, 0.0),
-            procs: Default::default(),
+            procs,
             perf: Default::default(),
             history: Default::default(),
             startup: Default::default(),
             users: Default::default(),
-            details: details::State::new(&settings.details_columns),
+            details,
             services: Default::default(),
             settings_page: Default::default(),
             tray_rx,
             start_hidden,
             quitting: false,
-            remind_takeover: settings.welcome_seen,
+            remind_takeover,
             cjk_loaded: ui_scripts,
             cjk_checked: 0,
             loaded_font,
@@ -497,6 +517,26 @@ impl App {
         }
     }
 
+    fn apply_window_level(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            if self.settings.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            },
+        ));
+    }
+
+    fn apply_update_speed(&mut self) {
+        if self.settings.update_speed != UpdateSpeed::Paused {
+            self.last_active_speed = self.settings.update_speed;
+        }
+        self.shared.set_speed(
+            self.settings.update_speed.interval_ms(),
+            self.settings.update_speed == UpdateSpeed::Paused,
+        );
+    }
+
     fn apply_settings(&mut self, ctx: &egui::Context) {
         let language_before = crate::i18n::lang();
         crate::i18n::set_language(self.settings.language);
@@ -523,22 +563,13 @@ impl App {
             );
         }
         theme::apply(ctx, self.settings.theme);
-        self.shared.set_speed(
-            self.settings.update_speed.interval_ms(),
-            self.settings.update_speed == UpdateSpeed::Paused,
-        );
+        self.apply_update_speed();
         self.shared.set_gpu_enabled(self.settings.monitor_gpu);
         let meter_active =
             self.settings.taskbar != TaskbarStyle::Off && self.settings.meter_metrics.any();
         self.shared.set_tray_active(meter_active);
         taskbar::set_config(&self.settings);
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-            if self.settings.always_on_top {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            },
-        ));
+        self.apply_window_level(ctx);
         self.settings.save();
     }
 
@@ -818,6 +849,52 @@ impl App {
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                Action::EndTaskForce(pids) => {
+                    if !pids.is_empty() {
+                        let elevated = self.elevated;
+                        let shared = self.shared.clone();
+                        self.job(ctx, move || {
+                            let mut failed: Vec<String> = Vec::new();
+                            for (pid, name) in pids {
+                                if let Err(e) = process::terminate(pid) {
+                                    failed.push(format!("{name} ({pid}): {e}"));
+                                }
+                            }
+                            shared.refresh_now();
+                            if failed.is_empty() {
+                                Ok(String::new())
+                            } else {
+                                let hint = if elevated {
+                                    ""
+                                } else {
+                                    tr(" Restarting as administrator may help.")
+                                };
+                                Err(trf("Could not end {0}.{1}", &[&failed.join("; "), &hint]))
+                            }
+                        });
+                    }
+                }
+                Action::RestartExplorer => {
+                    let shared = self.shared.clone();
+                    self.job(ctx, move || {
+                        let r = shell::restart_explorer();
+                        shared.refresh_now();
+                        r.map(|()| tr("Explorer restarted").to_string())
+                            .map_err(|e| trf("Could not restart Explorer: {0}", &[&e]))
+                    });
+                }
+                Action::ExportCsv {
+                    default_name,
+                    content,
+                } => {
+                    self.job(ctx, move || {
+                        match shell::save_csv_file(&default_name, &content) {
+                            Ok(Some(path)) => Ok(trf("Exported to {0}", &[&path.display()])),
+                            Ok(None) => Ok(String::new()),
+                            Err(e) => Err(trf("Could not export CSV: {0}", &[&e])),
+                        }
+                    });
+                }
             }
         }
     }
@@ -961,6 +1038,53 @@ impl App {
         });
     }
 
+    fn pin_button(&mut self, ui: &mut Ui, pal: &Palette) {
+        let pinned = self.settings.always_on_top;
+        let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, pinned, tr("Always on top"))
+        });
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let (fill, stroke, fg) = if pinned {
+                let fill = pal.accent.gamma_multiply(if pal.dark {
+                    if resp.hovered() { 0.34 } else { 0.25 }
+                } else if resp.hovered() {
+                    0.22
+                } else {
+                    0.14
+                });
+                (fill, pal.accent, pal.accent)
+            } else if resp.hovered() {
+                (pal.hover, pal.axis, pal.text)
+            } else {
+                (pal.surface_alt, pal.border, pal.text_dim)
+            };
+            p.rect_filled(rect, CornerRadius::same(5), fill);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0, stroke),
+                StrokeKind::Inside,
+            );
+            paint_pin_icon(p, rect, fg, pinned);
+            if resp.has_focus() {
+                p.rect_stroke(
+                    rect.expand(1.5),
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, pal.accent),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+        if resp.on_hover_text(tr("Always on top")).clicked() {
+            self.settings.always_on_top = !self.settings.always_on_top;
+            let ctx = ui.ctx().clone();
+            self.apply_window_level(&ctx);
+            self.settings.save();
+        }
+    }
+
     fn status_bar(
         &mut self,
         ui: &mut Ui,
@@ -969,19 +1093,154 @@ impl App {
         actions: &mut Vec<Action>,
     ) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.spacing_mut().item_spacing.x = 12.0;
             let dim = |t: String| RichText::new(t).color(pal.text_dim).size(12.0);
             ui.label(dim(trf("{0} processes", &[&(snap.perf.cpu.processes.max(snap.procs.len() as u32))])));
             ui.label(dim(format!("CPU {:.0}%", snap.perf.cpu.usage)));
             ui.label(dim(trf("Memory {0}%", &[&format!("{:.0}", snap.perf.mem.used_pct())])));
             ui.label(dim(trf("Refresh cost {0} ms", &[&format!("{:.1}", snap.timings.avg_ms)])))
                 .on_hover_text(tr("Average time one refresh of all data takes. Details are on the Settings page."));
-            if self.settings.update_speed == UpdateSpeed::Paused {
-                ui.label(RichText::new(tr("Updates paused")).color(pal.serious).size(12.0));
-                if ui.small_button(tr("Refresh now")).clicked() {
+
+            let paused = self.settings.update_speed == UpdateSpeed::Paused;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+
+                // Compact Pause / Resume toggle button.
+                let tip = if paused {
+                    tr("Resume updates")
+                } else {
+                    tr("Pause updates")
+                };
+                let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+                if ui.is_rect_visible(rect) {
+                    let p = ui.painter();
+                    if paused {
+                        let fill = pal.serious.gamma_multiply(if pal.dark {
+                            if resp.hovered() { 0.30 } else { 0.20 }
+                        } else if resp.hovered() {
+                            0.22
+                        } else {
+                            0.14
+                        });
+                        p.rect_filled(rect, CornerRadius::same(4), fill);
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, CornerRadius::same(4), pal.hover);
+                    }
+                    let fg = if paused {
+                        pal.serious
+                    } else if resp.hovered() {
+                        pal.text
+                    } else {
+                        pal.text_dim
+                    };
+                    let c = rect.center();
+                    if paused {
+                        p.add(Shape::convex_polygon(
+                            vec![
+                                pos2(c.x - 3.0, c.y - 4.5),
+                                pos2(c.x + 4.5, c.y),
+                                pos2(c.x - 3.0, c.y + 4.5),
+                            ],
+                            fg,
+                            Stroke::NONE,
+                        ));
+                    } else {
+                        p.rect_filled(
+                            Rect::from_center_size(pos2(c.x - 2.4, c.y), vec2(2.2, 8.8)),
+                            CornerRadius::same(1),
+                            fg,
+                        );
+                        p.rect_filled(
+                            Rect::from_center_size(pos2(c.x + 2.4, c.y), vec2(2.2, 8.8)),
+                            CornerRadius::same(1),
+                            fg,
+                        );
+                    }
+                }
+                if resp.on_hover_text(tip).clicked() {
+                    if paused {
+                        self.settings.update_speed = self.last_active_speed;
+                        self.apply_update_speed();
+                        self.shared.refresh_now();
+                    } else {
+                        self.last_active_speed = self.settings.update_speed;
+                        self.settings.update_speed = UpdateSpeed::Paused;
+                        self.apply_update_speed();
+                    }
+                    self.settings.save();
+                }
+
+                // Clickable update speed selector menu.
+                let speed_text = tr(self.settings.update_speed.label());
+                let galley = ui.painter().layout_no_wrap(
+                    speed_text.to_string(),
+                    FontId::proportional(12.0),
+                    Color32::PLACEHOLDER,
+                );
+                let pad_x = 6.0;
+                let arrow_w = 10.0;
+                let w = (pad_x * 2.0 + galley.size().x + arrow_w).ceil();
+                let (srect, sresp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
+                if ui.is_rect_visible(srect) {
+                    let p = ui.painter();
+                    if sresp.hovered() {
+                        p.rect_filled(srect, CornerRadius::same(4), pal.hover);
+                    }
+                    let fg = if paused {
+                        pal.serious
+                    } else if sresp.hovered() {
+                        pal.text
+                    } else {
+                        pal.text_dim
+                    };
+                    p.galley(
+                        pos2(srect.left() + pad_x, srect.center().y - galley.size().y * 0.5),
+                        galley,
+                        fg,
+                    );
+                    let ax = srect.right() - pad_x - 3.0;
+                    let ay = srect.center().y;
+                    p.add(Shape::line(
+                        vec![
+                            pos2(ax - 2.8, ay - 1.2),
+                            pos2(ax, ay + 1.8),
+                            pos2(ax + 2.8, ay - 1.2),
+                        ],
+                        Stroke::new(1.3, fg),
+                    ));
+                }
+                let sresp = sresp.on_hover_text(tr("Update speed"));
+                egui::Popup::menu(&sresp).show(|ui| {
+                    for speed in UpdateSpeed::ALL {
+                        let selected = self.settings.update_speed == speed;
+                        if ui.selectable_label(selected, tr(speed.label())).clicked() {
+                            let was_paused = self.settings.update_speed == UpdateSpeed::Paused;
+                            self.settings.update_speed = speed;
+                            self.apply_update_speed();
+                            if was_paused && speed != UpdateSpeed::Paused {
+                                self.shared.refresh_now();
+                            }
+                            self.settings.save();
+                            ui.close();
+                        }
+                    }
+                });
+
+                if paused && ui.small_button(tr("Refresh now")).clicked() {
                     actions.push(Action::RefreshNow);
                 }
+            });
+
+            if self.ctrl_frozen {
+                status_pill(ui, pal, tr("Frozen (Ctrl)"), pal.accent, true);
             }
+            if (self.tab == Tab::Processes && self.procs.is_sort_paused())
+                || (self.tab == Tab::Details && self.details.is_sort_paused())
+            {
+                status_pill(ui, pal, tr("Sort paused"), pal.text_dim, false);
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 self.update_badge(ui, pal);
@@ -1215,7 +1474,11 @@ impl App {
         let logical = snap.perf.cpu.logical;
 
         let modal = egui::Modal::new(egui::Id::unique("rtm-dialog")).show(ctx, |ui| {
-            ui.set_width(430.0);
+            ui.set_width(if matches!(dialog, Dialog::Shortcuts) {
+                500.0
+            } else {
+                430.0
+            });
             match dialog {
                 Dialog::RunTask { command, admin, error, focus } => {
                     ui.label(strong(tr("Run new task"), 17.0));
@@ -1297,9 +1560,13 @@ impl App {
                     egui::Grid::new("shortcuts").num_columns(2).spacing([28.0, 6.0]).show(ui, |ui| {
                         for (keys, what) in [
                             ("Ctrl+1 \u{2026} Ctrl+7", tr("Open a page (Processes \u{2026} Services)")),
-                            ("Ctrl+F", tr("Filter the list")),
+                            ("Ctrl+Tab / Ctrl+Shift+Tab", tr("Next / previous page")),
+                            ("Ctrl+F, /", tr("Filter list (or type directly on Processes)")),
                             ("Esc", tr("Clear the filter")),
+                            ("Ctrl", tr("Hold to freeze updates")),
                             ("Delete", tr("End the selected task")),
+                            ("Shift+Delete", tr("End selected task without confirmation")),
+                            ("Ctrl+C / Ctrl+Shift+C", tr("Copy selected name / full details")),
                             ("Ctrl+N", tr("Run new task")),
                             ("F5", tr("Refresh now")),
                             ("F1", tr("Show this list")),
@@ -1496,8 +1763,17 @@ impl eframe::App for App {
         );
 
         // Tell the sampler we are visible and which page is showing, then take the latest data.
+        // While Ctrl is held (outside text inputs and modals), freeze the displayed snapshot and
+        // swap in the latest sample as soon as Ctrl is released.
         self.shared.ui_frame(self.tab);
-        let snap = self.shared.snapshot();
+        let typing = ctx.text_edit_focused();
+        let no_modal = self.dialog.is_none() && !self.update_modal;
+        self.ctrl_frozen =
+            ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt) && !typing && no_modal;
+        if !self.ctrl_frozen || self.snap.seq == 0 {
+            self.snap = self.shared.snapshot();
+        }
+        let snap = self.snap.clone();
         widgets::SAMPLE_INTERVAL_MS.store(
             self.settings.update_speed.interval_ms(),
             std::sync::atomic::Ordering::Relaxed,
@@ -1506,7 +1782,8 @@ impl eframe::App for App {
         self.poll_updates(&ctx);
         while let Ok(result) = self.jobs_rx.try_recv() {
             match result {
-                Ok(msg) => self.toast(msg, false),
+                Ok(msg) if !msg.is_empty() => self.toast(msg, false),
+                Ok(_) => {}
                 Err(msg) => self.toast(msg, true),
             }
             self.shared.refresh_lists();
@@ -1581,8 +1858,23 @@ impl eframe::App for App {
             }
         }
 
-        let typing = ctx.egui_wants_keyboard_input();
-        let (page_key, ctrl_n, ctrl_q, f1) = ctx.input(|i| {
+        let (
+            page_key,
+            ctrl_tab,
+            ctrl_tab_rev,
+            ctrl_n,
+            ctrl_q,
+            f1,
+            ctrl_f,
+            f5,
+            del,
+            shift_del,
+            esc,
+            slash_key,
+            copy_name,
+            copy_details,
+            typed_text,
+        ) = ctx.input(|i| {
             let page = [
                 Key::Num1,
                 Key::Num2,
@@ -1594,16 +1886,75 @@ impl eframe::App for App {
             ]
             .iter()
             .position(|k| i.modifiers.command && i.key_pressed(*k));
+            let tab_pressed = i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::Tab);
+            let no_mods = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            let del = no_mods && !i.modifiers.shift && i.key_pressed(Key::Delete);
+            // On Windows, `egui-winit` translates Shift+Delete (`is_cut_command`) into
+            // `Event::Cut` and returns without emitting `Event::Key(Key::Delete)`.
+            let shift_del = no_mods
+                && i.modifiers.shift
+                && (i.key_pressed(Key::Delete)
+                    || i.events.iter().any(|e| matches!(e, egui::Event::Cut)));
+            let slash = (no_mods && !i.modifiers.shift && i.key_pressed(Key::Slash))
+                || (no_mods
+                    && i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Text(t) if t == "/")));
+            let copy_details = i.modifiers.command
+                && i.modifiers.shift
+                && !i.modifiers.alt
+                && i.key_pressed(Key::C);
+            let copy_name = !copy_details
+                && (i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                    || (i.modifiers.command
+                        && !i.modifiers.shift
+                        && !i.modifiers.alt
+                        && i.key_pressed(Key::C)));
+            let mut typed = String::new();
+            if no_mods && !slash {
+                for ev in &i.events {
+                    if let egui::Event::Text(text) = ev
+                        && !text.is_empty()
+                        && text != "/"
+                        && text.chars().all(|c| !c.is_control() && !c.is_whitespace())
+                    {
+                        typed.push_str(text);
+                    }
+                }
+            }
             (
                 page,
+                tab_pressed && !i.modifiers.shift,
+                tab_pressed && i.modifiers.shift,
                 i.modifiers.command && i.key_pressed(Key::N),
                 i.modifiers.command && i.key_pressed(Key::Q),
                 i.key_pressed(Key::F1),
+                i.modifiers.command && i.key_pressed(Key::F),
+                i.key_pressed(Key::F5),
+                del,
+                shift_del,
+                i.key_pressed(Key::Escape),
+                slash,
+                copy_name,
+                copy_details,
+                typed,
             )
         });
-        if self.dialog.is_none() {
+        if no_modal {
             if let Some(i) = page_key {
                 self.tab = Tab::PAGES[i];
+            } else if ctrl_tab {
+                let pages = Tab::PAGES;
+                self.tab = match pages.iter().position(|&t| t == self.tab) {
+                    Some(idx) => pages[(idx + 1) % pages.len()],
+                    None => pages[0],
+                };
+            } else if ctrl_tab_rev {
+                let pages = Tab::PAGES;
+                self.tab = match pages.iter().position(|&t| t == self.tab) {
+                    Some(idx) => pages[(idx + pages.len() - 1) % pages.len()],
+                    None => pages[pages.len() - 1],
+                };
             }
             if ctrl_n {
                 actions.push(Action::RunTaskDialog);
@@ -1615,22 +1966,31 @@ impl eframe::App for App {
         if ctrl_q {
             actions.push(Action::Quit);
         }
-        let (ctrl_f, f5, del, esc) = ctx.input(|i| {
-            (
-                i.modifiers.command && i.key_pressed(Key::F),
-                i.key_pressed(Key::F5),
-                i.key_pressed(Key::Delete),
-                i.key_pressed(Key::Escape),
-            )
-        });
-        if ctrl_f {
+        if ctrl_f && no_modal {
             self.focus_search = true;
         }
         if f5 {
             actions.push(Action::RefreshNow);
         }
-        if esc && self.dialog.is_none() && !self.search.is_empty() {
+        if esc && no_modal && !self.search.is_empty() {
             self.search.clear();
+        }
+        let filterable = matches!(
+            self.tab,
+            Tab::Processes | Tab::AppHistory | Tab::Startup | Tab::Details | Tab::Services
+        );
+        let popup_open = egui::Popup::is_any_open(&ctx);
+        if slash_key && filterable && no_modal && !typing && !popup_open {
+            self.focus_search = true;
+        } else if !typed_text.is_empty()
+            && self.tab == Tab::Processes
+            && no_modal
+            && !typing
+            && !popup_open
+        {
+            self.search.push_str(&typed_text);
+            self.focus_search = true;
+            self.move_search_cursor_end = true;
         }
 
         // Navigation rail ---------------------------------------------------------------------
@@ -1667,10 +2027,6 @@ impl eframe::App for App {
 
         // Header: page title, filter box, page commands ----------------------------------------
         let search_lower = self.search.trim().to_lowercase();
-        let filterable = matches!(
-            self.tab,
-            Tab::Processes | Tab::AppHistory | Tab::Startup | Tab::Details | Tab::Services
-        );
         egui::Panel::top("header")
             .resizable(false)
             .show_separator_line(false)
@@ -1689,17 +2045,25 @@ impl eframe::App for App {
                     ui.label(strong(tr(self.tab.title()), 20.0).color(pal.text));
                     ui.add_space(14.0);
                     if filterable {
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.search)
-                                .hint_text(tr("Filter by name, publisher or PID"))
-                                .desired_width(250.0),
-                        );
+                        let mut out = egui::TextEdit::singleline(&mut self.search)
+                            .hint_text(tr("Filter by name, publisher or PID"))
+                            .desired_width(250.0)
+                            .show(ui);
                         if self.focus_search {
-                            edit.request_focus();
+                            if self.move_search_cursor_end {
+                                let end = egui::text::CCursor::new(self.search.chars().count());
+                                out.state
+                                    .cursor
+                                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                                out.state.store(&ctx, out.response.id);
+                            }
+                            out.response.request_focus();
                         }
                     }
                     self.focus_search = false;
+                    self.move_search_cursor_end = false;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.pin_button(ui, &pal);
                         let mut env = Env {
                             snap: &snap,
                             pal,
@@ -1780,8 +2144,21 @@ impl eframe::App for App {
                 }
                 match self.tab {
                     Tab::Processes => {
-                        if del && !typing && self.dialog.is_none() {
-                            self.procs.end_selected(&mut env);
+                        if !typing && no_modal {
+                            if shift_del {
+                                self.procs.end_selected_force(&mut env);
+                            } else if del {
+                                self.procs.end_selected(&mut env);
+                            }
+                            if copy_details {
+                                if let Some(text) = self.procs.selected_copy_details(&env) {
+                                    env.actions.push(Action::Copy(text));
+                                }
+                            } else if copy_name
+                                && let Some(text) = self.procs.selected_copy_name(&env)
+                            {
+                                env.actions.push(Action::Copy(text));
+                            }
                         }
                         self.procs.show(ui, &mut env)
                     }
@@ -1790,8 +2167,21 @@ impl eframe::App for App {
                     Tab::Startup => self.startup.show(ui, &mut env),
                     Tab::Users => self.users.show(ui, &mut env),
                     Tab::Details => {
-                        if del && !typing && self.dialog.is_none() {
-                            self.details.end_selected(&mut env);
+                        if !typing && no_modal {
+                            if shift_del {
+                                self.details.end_selected_force(&mut env);
+                            } else if del {
+                                self.details.end_selected(&mut env);
+                            }
+                            if copy_details {
+                                if let Some(text) = self.details.selected_copy_details(&env) {
+                                    env.actions.push(Action::Copy(text));
+                                }
+                            } else if copy_name
+                                && let Some(text) = self.details.selected_copy_name(&env)
+                            {
+                                env.actions.push(Action::Copy(text));
+                            }
                         }
                         self.details.show(ui, &mut env)
                     }
@@ -1838,5 +2228,75 @@ impl eframe::App for App {
         if let Some(h) = self.sampler_thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+/// Compact pill indicator for transient status bar states (Ctrl freeze, hover sort pause).
+fn status_pill(ui: &mut Ui, pal: &Palette, text: &str, color: Color32, accent: bool) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(11.5), color);
+    let pad_x = 7.0;
+    let w = (pad_x * 2.0 + galley.size().x).ceil();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let (fill, stroke) = if accent {
+            (
+                color.gamma_multiply(if pal.dark { 0.24 } else { 0.14 }),
+                color.gamma_multiply(0.60),
+            )
+        } else {
+            (pal.hover, pal.border)
+        };
+        p.rect_filled(rect, CornerRadius::same(9), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(9),
+            Stroke::new(1.0, stroke),
+            StrokeKind::Inside,
+        );
+        p.galley(
+            pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            color,
+        );
+    }
+}
+
+/// Crisp vector thumbtack glyph for the top-bar "Always on top" toggle.
+fn paint_pin_icon(painter: &egui::Painter, rect: Rect, color: Color32, pinned: bool) {
+    let c = rect.center();
+    if pinned {
+        painter.rect_filled(
+            Rect::from_min_max(pos2(c.x - 3.5, c.y - 6.0), pos2(c.x + 3.5, c.y - 4.5)),
+            CornerRadius::same(1),
+            color,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(pos2(c.x - 2.3, c.y - 4.8), pos2(c.x + 2.3, c.y - 0.3)),
+            CornerRadius::ZERO,
+            color,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(pos2(c.x - 4.5, c.y - 0.5), pos2(c.x + 4.5, c.y + 1.3)),
+            CornerRadius::same(1),
+            color,
+        );
+        painter.line_segment(
+            [pos2(c.x, c.y + 1.2), pos2(c.x, c.y + 6.3)],
+            Stroke::new(1.6, color),
+        );
+    } else {
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        let pt = |x: f32, y: f32| pos2(c.x + (x - y) * k, c.y + (x + y) * k);
+        let s = Stroke::new(1.4, color);
+        painter.line_segment([pt(-3.4, -5.8), pt(3.4, -5.8)], s);
+        painter.line_segment([pt(-2.2, -5.8), pt(-2.2, -0.4)], s);
+        painter.line_segment([pt(2.2, -5.8), pt(2.2, -0.4)], s);
+        painter.line_segment([pt(-4.4, 0.4), pt(4.4, 0.4)], s);
+        painter.line_segment([pt(-2.2, -0.4), pt(-4.4, 0.4)], s);
+        painter.line_segment([pt(2.2, -0.4), pt(4.4, 0.4)], s);
+        painter.line_segment([pt(0.0, 0.4), pt(0.0, 6.2)], s);
     }
 }

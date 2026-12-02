@@ -1,6 +1,7 @@
 //! User interface. Pages draw from an immutable snapshot and queue [`Action`]s; nothing in here
 //! talks to the operating system while a frame is being laid out.
 
+pub mod csv;
 pub mod details;
 pub mod history;
 pub mod icons;
@@ -13,6 +14,8 @@ pub mod theme;
 pub mod users;
 pub mod widgets;
 
+pub use csv::build_csv;
+
 use crate::model::{Priority, ProcKey, Snapshot, StartupItem};
 use crate::settings::Settings;
 
@@ -24,6 +27,8 @@ pub enum Action {
         tree: bool,
         confirm: bool,
     },
+    /// Force-end processes immediately without confirmation (e.g. `Shift+Delete`).
+    EndTaskForce(Vec<(u32, String)>),
     SetPriority(u32, Priority),
     AffinityDialog(u32, String),
     Efficiency {
@@ -54,6 +59,13 @@ pub enum Action {
     SettingsChanged,
     ReplaceTaskManager(bool),
     RestartElevated,
+    /// Restart the current session's Windows desktop shell (`explorer.exe`).
+    RestartExplorer,
+    /// Save CSV content via a native Save File dialog.
+    ExportCsv {
+        default_name: String,
+        content: String,
+    },
     RefreshNow,
     ClearFilter,
     ShowShortcuts,
@@ -89,15 +101,17 @@ pub fn toggle_sort<C: PartialEq + Copy>(sort: &mut (C, bool), col: C, default_de
     }
 }
 
-/// Clickable column header with a sort arrow. `top` is an optional summary line (e.g. "12%").
-pub fn header_cell(
+/// Clickable column header with a sort arrow, returning the underlying [`eframe::egui::Response`]
+/// so callers can attach right-click context menus or hover tooltips. `top` is an optional summary
+/// line (e.g. "12%").
+pub fn header_cell_resp(
     ui: &mut eframe::egui::Ui,
     pal: &theme::Palette,
     label: &str,
     top: Option<&str>,
     right_align: bool,
     sorted: Option<bool>,
-) -> bool {
+) -> eframe::egui::Response {
     use eframe::egui::{Align2, FontId, Sense, pos2};
     let rect = ui.max_rect();
     let resp = ui.interact(rect, ui.scope_id().with(label), Sense::click());
@@ -151,7 +165,19 @@ pub fn header_cell(
         ui.painter()
             .line_segment([pos2(cx + 3.0, tip + wing), pos2(cx, tip)], stroke);
     }
-    resp.clicked()
+    resp
+}
+
+/// Clickable column header with a sort arrow. `top` is an optional summary line (e.g. "12%").
+pub fn header_cell(
+    ui: &mut eframe::egui::Ui,
+    pal: &theme::Palette,
+    label: &str,
+    top: Option<&str>,
+    right_align: bool,
+    sorted: Option<bool>,
+) -> bool {
+    header_cell_resp(ui, pal, label, top, right_align, sorted).clicked()
 }
 
 /// Case-insensitive "contains" against an already lower-cased needle, without allocating for
