@@ -704,6 +704,13 @@ impl State {
                     Some(tr("Applies to \u{201c}End process\u{201d} on the Details page.")),
                     &mut env.settings.confirm_end_process,
                 );
+                changed |= rows.toggle(
+                    tr("Hold sort order on hover"),
+                    Some(tr(
+                        "Freeze row order while hovering over the process list or opening a menu.",
+                    )),
+                    &mut env.settings.hold_sort_on_hover,
+                );
             });
 
             ui.add_space(16.0);

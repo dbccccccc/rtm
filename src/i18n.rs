@@ -307,6 +307,7 @@ mod tests {
                 .iter()
                 .flat_map(|c| [c.title(), c.short()]),
         );
+        indirect.extend(crate::ui::processes::Col::ALL.iter().map(|c| c.label()));
         indirect.extend(
             [
                 ProcStatus::Running,

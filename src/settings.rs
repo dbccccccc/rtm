@@ -291,6 +291,12 @@ pub struct Settings {
     pub nav_collapsed: bool,
     /// Processes tab: group into Apps / Background processes / Windows processes.
     pub group_by_type: bool,
+    /// Names of the visible columns on the Processes tab (empty = defaults).
+    pub process_columns: Vec<String>,
+    /// Pause table re-sorting while the pointer hovers over a process table.
+    pub hold_sort_on_hover: bool,
+    /// Processes tab: hide Windows system processes (header totals remain system-wide).
+    pub hide_system_processes: bool,
     pub cpu_graph: CpuGraphMode,
     pub show_kernel_times: bool,
     pub confirm_end_process: bool,
@@ -342,6 +348,9 @@ impl Default for Settings {
             always_on_top: false,
             nav_collapsed: false,
             group_by_type: true,
+            process_columns: Vec::new(),
+            hold_sort_on_hover: true,
+            hide_system_processes: false,
             cpu_graph: CpuGraphMode::Overall,
             show_kernel_times: false,
             confirm_end_process: true,
@@ -485,6 +494,37 @@ mod tests {
             "Segoe UI Variable Text"
         );
         assert_eq!(strip_font_weight_suffix("Light"), "Light");
+    }
+
+    #[test]
+    fn deserializes_legacy_json_with_usability_defaults() {
+        let legacy = r#"{
+            "group_by_type": false,
+            "details_columns": ["Name", "PID"]
+        }"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("legacy settings JSON");
+        assert!(!parsed.group_by_type);
+        assert_eq!(parsed.details_columns, vec!["Name", "PID"]);
+        assert!(parsed.process_columns.is_empty());
+        assert!(parsed.hold_sort_on_hover);
+        assert!(!parsed.hide_system_processes);
+
+        let empty: Settings = serde_json::from_str("{}").expect("empty JSON");
+        assert!(empty.process_columns.is_empty());
+        assert!(empty.hold_sort_on_hover);
+        assert!(!empty.hide_system_processes);
+
+        let custom = Settings {
+            process_columns: vec!["Name".into(), "CPU".into()],
+            hold_sort_on_hover: false,
+            hide_system_processes: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&custom).expect("serialize settings");
+        let roundtrip: Settings = serde_json::from_str(&json).expect("deserialize roundtrip");
+        assert_eq!(roundtrip.process_columns, vec!["Name", "CPU"]);
+        assert!(!roundtrip.hold_sort_on_hover);
+        assert!(roundtrip.hide_system_processes);
     }
 
     #[test]
